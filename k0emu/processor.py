@@ -28,6 +28,18 @@ class Processor:
     def inst_cycles(self):
         return self._inst_cycles
 
+    def add_cycles(self, cycles):
+        """Add cycles to the total cycle count for time the CPU spends
+        outside of instruction execution.  The bus is not ticked; the
+        caller ticks it if the devices should see the same cycles.  The
+        cycle count of the current instruction is not changed."""
+        if isinstance(cycles, bool) or not isinstance(cycles, int):
+            raise TypeError("cycles must be an int, not %s" %
+                            type(cycles).__name__)
+        if cycles < 0:
+            raise ValueError("cycles must not be negative: %d" % cycles)
+        self._total_cycles += cycles
+
     def reset(self):
         self.write_psw(0x02)
         self.write_sp(0)
