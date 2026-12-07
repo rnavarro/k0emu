@@ -28,6 +28,11 @@ class Bus:
         self._due = _NEVER   # owed count at which something is due
         self._due_devices = _NEVER  # the same, for the lazy devices only
 
+        # Bumped whenever the mapping or the synced addresses change, for
+        # anything that caches per-address facts (Processor.run's operand
+        # table).
+        self._map_version = 0
+
         # Lazy interrupt controller: see set_lazy_interrupts().
         self._lazy_interrupts = False  # asked for
         self._lazy_intc = None         # the controller, while it is lazy
@@ -69,6 +74,7 @@ class Bus:
             raise ValueError("%s: ranges cover %d bytes but device size is %d" %
                              (device.name, register, device.size))
 
+        self._map_version += 1
         if self._syncs_on_access(device):
             for start, end in address_ranges:
                 for address in range(start, end + 1):
@@ -222,6 +228,7 @@ class Bus:
         for address in range(self.ADDRESS_SPACE_SIZE):
             if self._devices_by_address[address] is device:
                 self._sync_at[address] = sync
+        self._map_version += 1
         self.reschedule()
 
     def set_lazy_interrupts(self, enabled):

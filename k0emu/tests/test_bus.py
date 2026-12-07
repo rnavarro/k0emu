@@ -394,6 +394,16 @@ class BusTests(unittest.TestCase):
         bus.sync()
         self.assertEqual(mem.ticks, 7)
 
+    def test_map_version_counts_mapping_and_sync_changes(self):
+        bus = Bus(_FakeProcessor())
+        v0 = bus._map_version
+        mem = MemoryDevice("ram", size=1)
+        bus.add_device(mem, (0x2000, 0x2000))
+        v1 = bus._map_version
+        self.assertGreater(v1, v0)
+        bus.set_sync_on_access(mem, True)
+        self.assertGreater(bus._map_version, v1)
+
     def test_owed_cycles(self):
         log = []
         bus = Bus(_FakeProcessor())
