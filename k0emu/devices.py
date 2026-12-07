@@ -1,4 +1,24 @@
 class BaseDevice:
+    # Lazy ticking (see Bus.tick).  A device may define next_due(): the
+    # number of cycles, counted from the last time the bus ticked it, before
+    # tick() can do anything observable (raise an interrupt, change a pin,
+    # change what a register reads), or None if it never will.  The bus then
+    # holds the device's cycles back until that point, until the CPU accesses
+    # one of its registers, or until Bus.sync().  The device must give the
+    # same result for tick(a) followed by tick(b) as for tick(a + b) whenever
+    # a is below its next_due().  A device that overrides tick() without
+    # defining next_due() is ticked on every instruction, as before; one that
+    # keeps the default tick() only counts, and is ticked lazily.
+    next_due = None
+
+    # True: the bus brings every lazily ticked device up to date before the
+    # CPU accesses this device's registers, and re-reads next_due() after.
+    # None: True exactly when the device defines next_due().
+    sync_on_access = None
+
+    # Set by the bus: True while the bus holds this device's cycles back.
+    _lazy = False
+
     def __init__(self, name, high_speed=False):
         """
         high_speed: if True, the processor does not add an extra wait
@@ -26,8 +46,22 @@ class BaseDevice:
     def reset(self):
         pass
 
+    @property
+    def ticks(self):
+        """Cycles this device has been ticked, including any the bus is
+        still holding back."""
+        if self._lazy:
+            return self._ticks + self.bus._owed
+        return self._ticks
+
+    @ticks.setter
+    def ticks(self, value):
+        if self._lazy:
+            value -= self.bus._owed
+        self._ticks = value
+
     def tick(self, cycles):
-        self.ticks += cycles
+        self._ticks += cycles
 
     def wait_cycles(self, register, write):
         """Return the number of extra clocks the processor waits when it
