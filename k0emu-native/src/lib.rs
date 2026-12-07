@@ -8,6 +8,8 @@
 
 mod cpu;
 mod ops;
+mod ops61;
+mod ops71;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;

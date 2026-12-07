@@ -14,6 +14,7 @@ pub const KIND_READ: u8 = 3; // plain reads (plain_read device), writes -> Pytho
 pub const PSW_ADDRESS: u16 = 0xFF1E;
 pub const SP_ADDRESS: u16 = 0xFF1C;
 pub const REGISTERS_BASE: u16 = 0xFEF8;
+pub const BRK_VECTOR_ADDRESS: u16 = 0x003E;
 
 pub const CY: u8 = 0x01;
 pub const ISP: u8 = 0x02;
@@ -286,6 +287,16 @@ impl<'a> Cpu<'a> {
         let a = self.reg_address(p << 1)?;
         self.write_memory(a, v as u8)?;
         self.write_memory(a + 1, (v >> 8) as u8)
+    }
+
+    /// write_rb: select register bank 0..3 (two PSW writes, as Python).
+    pub fn write_rb(&mut self, value: u8) -> R<()> {
+        let rbs0 = (value & 1) << 3;
+        let rbs1 = (value & 2) << 4;
+        let psw = self.read_psw()? & !(RBS0 | RBS1);
+        self.write_psw(psw)?;
+        let psw = self.read_psw()? | (rbs0 | rbs1);
+        self.write_psw(psw)
     }
 
     pub fn update_psw_z(&mut self, value: u8) -> R<()> {
