@@ -887,6 +887,7 @@ class InterruptControllerDevice(BaseDevice):
         source_index = self._connections[(device, device_int)]
         reg_offset, bit, vector = self._SOURCES[source_index]
         self._regs[reg_offset] |= bit
+        self._dirty = True
 
     def reset(self):
         self._regs = bytearray(self.SIZE)
@@ -896,6 +897,11 @@ class InterruptControllerDevice(BaseDevice):
         # PR registers reset to 0xFF (all low priority)
         for i in range(8, 12):
             self._regs[i] = 0xFF
+        # tick() rescans only after the registers change.  Anything that
+        # changes them other than through write(), interrupt(),
+        # acknowledge_interrupt() or reset() must set _dirty.
+        self._dirty = True
+        self._result = None
 
     def read(self, register):
         self._check_bounds(register)
@@ -904,11 +910,18 @@ class InterruptControllerDevice(BaseDevice):
     def write(self, register, value):
         self._check_bounds(register)
         self._regs[register] = value
+        self._dirty = True
 
     def tick(self, cycles):
         """Evaluate pending interrupts and post result to the bus.
         Only updates if no interrupt is already waiting to be acknowledged."""
         if self.bus.pending_interrupt is not None:
+            return
+
+        # The scan depends only on the registers.  While they are unchanged
+        # since the last scan, its result stands.
+        if not self._dirty:
+            self.bus.pending_interrupt = self._result
             return
 
         from k0emu.bus import PendingInterrupt
@@ -934,9 +947,12 @@ class InterruptControllerDevice(BaseDevice):
                 best = PendingInterrupt(index, False, vector)
             # First match wins (default priority order)
 
+        self._dirty = False
+        self._result = best
         self.bus.pending_interrupt = best
 
     def acknowledge_interrupt(self, source_index):
         """Clear the IF flag for the given source."""
         reg_offset, bit, vector = self._SOURCES[source_index]
         self._regs[reg_offset] &= ~bit
+        self._dirty = True
