@@ -45,6 +45,50 @@ class CycleCountTests(unittest.TestCase):
         proc.step()
         self.assertEqual(proc.total_cycles, 6)
 
+    # add_cycles
+
+    def test_add_cycles_adds_to_total(self):
+        proc = _make_processor()
+        proc.write_memory_bytes(0, [0x00])  # nop
+        proc.step()
+        proc.add_cycles(100)
+        self.assertEqual(proc.total_cycles, 102)
+        proc.add_cycles(0)
+        self.assertEqual(proc.total_cycles, 102)
+
+    def test_add_cycles_does_not_change_inst_cycles(self):
+        proc = _make_processor()
+        proc.write_memory_bytes(0, [0x00])  # nop
+        proc.step()
+        proc.add_cycles(100)
+        self.assertEqual(proc.inst_cycles, 2)
+
+    def test_add_cycles_does_not_tick_bus(self):
+        proc = Processor()
+        mem = MemoryDevice("test_memory", size=0x10000)
+        proc.bus.add_device(mem, (0x0000, 0xFFFF))
+        proc.add_cycles(100)
+        self.assertEqual(mem.ticks, 0)
+
+    def test_add_cycles_cleared_by_reset(self):
+        proc = _make_processor()
+        proc.add_cycles(100)
+        proc.reset()
+        self.assertEqual(proc.total_cycles, 0)
+
+    def test_add_cycles_rejects_negative(self):
+        proc = _make_processor()
+        with self.assertRaises(ValueError):
+            proc.add_cycles(-1)
+        self.assertEqual(proc.total_cycles, 0)
+
+    def test_add_cycles_rejects_non_int(self):
+        proc = _make_processor()
+        for cycles in (1.5, True, "1", None):
+            with self.assertRaises(TypeError):
+                proc.add_cycles(cycles)
+        self.assertEqual(proc.total_cycles, 0)
+
     # nop                             ;00
     def test_cycles_00_nop(self):
         proc = _make_processor()
