@@ -173,25 +173,104 @@ Their ASSUMPTIONS lists stay Python data.
 - **The reference engine:** today's Python `Machine` behind the same API.  It
   stays runnable for bisecting a disputed behaviour, but not in daily runs.
 
-## Test-bench review
+## Test-bench contract
 
-hvac-control-0b is reviewing this API against every hook the hp harnesses use,
-marking each one covered, PARTIAL or MISSING.  That review is folded in before
-the API freezes.
+From hvac-control-0b's review of every hp reach-in: 15 families, with file:line
+census counts.  These pin the semantics the bench depends on.
+
+- **Watch payload:**
+  - `insn_pc` (the instruction-start pc) and `pc_at_access` (mid-instruction, as
+    `proc.pc` reads inside today's hooks);
+  - `cycle` is the instruction-start CPU count;
+  - optional SP and PSW capture;
+  - optional "capture N bytes at address" (the pair's PC probes).
+- **What a watch sees:** CPU data accesses and interrupt-dispatch pushes by
+  default.  Per-watch flags add instruction fetches (`fetch=`) and host
+  `bus_read` / `bus_write` / `poke` (`host=`).  Register-file, SP and PSW
+  accesses by instructions are included, since today's wrapped runs see them.
+- **Exec watch:** a PC set with LOG or EXIT, hit counts and register capture.
+  This replaces the step wrappers that count or capture at PCs.
+- **Sync granularity:** a CPU access to a synced register sees devices current to
+  the start of the current instruction; that instruction's cycles reach devices
+  at its end, as today.  `device.get` and every Exit present synced state.
+- **In-instruction reactions** become named Rust components.  EXIT-and-resume
+  would move each of them by one instruction.
+  - a per-read input sequence on a pin or port: read-value substitution;
+  - an intra-engine wire, with `invert` and release on input mode: the port
+    loopback;
+  - a UART RX queue with back-pressure: the next byte when RXB0 is read, or when
+    the receiver is neither full nor busy;
+  - frame templates taking bytes from RAM cells, or an EXIT at the frame
+    boundary only.
+- **Scheduled injection:**
+  - `uart_rx`, `set_pin` and `adc_input` with `at=` apply at the first
+    instruction boundary where the CPU cycle count is at or past `at`.  Several
+    items due at one boundary all apply, in order.  That equals today's in-tick
+    peers.
+  - Without `at=`, the request lands between instructions.
+  - A Rust pacer keeps the peers' anchoring: the nominal due cycle within a
+    frame, the actual cycle after a frame.
+  - `uart_rx` returns accepted, overrun or dropped synchronously, and takes
+    parity and framing error flags.
+  - `set_pin` has a release (tri-state).
+- **Counters:**
+  - `until_cycle` and `Exit.cycle` use the CPU cycle count, which restarts at every
+    internal or watchdog reset, as today.
+  - `until_time` uses monotonic emulated time, as an exact rational, segmented
+    on fCPU changes.
+  - `steps` counts executed instructions (today's `total_steps`, with the
+    `stamp_step` meaning).  Events carry the same step stamp.
+  - The bench gets `set_cycle` (tests that zero the counter) and a settable
+    budget (`_top_up_budget`).
+- **Missing calls, now in the API:**
+  - `reset()`, with `Machine.reset` semantics;
+  - `memory_map()`;
+  - fast-forward control (see above).
+- **Device fields:** besides scalars, arrays (`eeprom.mem`), append-only logs
+  (`tx_bytes`, `rs485.bus_bytes`, peer request/reply logs, with clear()), test
+  knobs (`wdte.counting`, `tm00._tm`, `_latch`, `_mode`), and peer commands
+  (`send`, `send_raw`, `send_periodic`, `script`, `stop`).
+- **Pair:** `Pair.run(until_time=, max_steps=)` returns an Exit naming the
+  engine, behind-first stepping, ties to MWH089, rescaling on a clock
+  generation change, and a `link()` with `invert=`, release on input mode and
+  an edge log.  `delay=0` is exactly today's behaviour.
+- **Traces:**
+  - caller-owned shared buffers, shareable across engines (one bitmap per image
+    kind, as the coverage tools use today);
+  - at least two per engine (a global trace and a scoped one);
+  - excluded from `snapshot()` and kept by reference on `clone()`.
+- **Snapshots** include pending scheduled injections and the watch and trace
+  registrations.  Python peers that stay Python are deep-copied beside the
+  engine bytes.
+- **Class-level patches** (coverage tools patching `Processor`, `Machine`,
+  `Bus`) move into the bench facade: one engine factory with a creation-hook
+  list.
+- **Build identity (blocking):**
+  - The engine exposes `build_digest()`: the content hash of the loaded native
+    library plus the reference engine's source tree hash.
+  - Every bench cache key includes it: pccov_filecache, the OEM cache, the
+    harness cache, the mutant cache and affected-tests.  Then a Rust change can
+    never replay a stale verdict.
 
 ## Order
 
-1. This document.
-2. Engine skeleton, the snapshot format, and the Python reference engine behind
-   the same API.
-3. Scheduler (due-only plus the notify contract) and interrupt controller in Rust.
-4. Peripherals into `kc2`, ranked by measured Python time: timers, clock and
-   converters, watchdog, ADC, then UART, flash and hidden ROM.  The last three come
-   last because their models are still moving.
-5. The hp harness moved to watches and events, family by family, with
-   hvac-control-0b.  Engine idle skipping comes with the families that use
-   IdleSkipper today.
-6. Rust becomes the default.  The Python engine is reference-only.
+1. This document; frozen once the test-bench contract above is agreed.
+2. `build_digest()`, and its use in every bench cache key (blocking).
+3. A bench-side `Machine` facade over **today's Python engine**, implementing
+   this API: watches, exec watch, the in-instruction components, injection,
+   events, reset and snapshot.  The hp tests move onto it with outcomes
+   identical, while the engine underneath is unchanged.  Swapping the Rust
+   engine in later is then one switch, provable test by test.
+4. Engine skeleton and snapshot format in Rust, behind the same facade.
+5. Scheduler (due-only plus the notify contract) and interrupt controller in Rust.
+6. The always-mounted peers in Rust early: MWH089Peer, RS-485 and EEPROM.  That
+   makes the post-boot point cloneable, so the ~1,000 water tests stop paying
+   the 649,547-step boot each.
+7. Peripherals into `kc2`, ranked by measured Python time: timers, clock and
+   converters, watchdog, ADC, then UART, flash and hidden ROM.  The last three
+   come last because their models are still moving.  Engine idle skipping
+   comes with the families that use IdleSkipper today.
+8. Rust becomes the default.  The Python engine is reference-only.
 
 ## Today's native core
 
