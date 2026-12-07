@@ -404,6 +404,129 @@ class BusTests(unittest.TestCase):
         bus.sync()
         self.assertEqual(mem.ticks, 7)
 
+    def test_map_version_counts_mapping_and_sync_changes(self):
+        bus = Bus(_FakeProcessor())
+        v0 = bus._map_version
+        mem = MemoryDevice("ram", size=1)
+        bus.add_device(mem, (0x2000, 0x2000))
+        v1 = bus._map_version
+        self.assertGreater(v1, v0)
+        bus.set_sync_on_access(mem, True)
+        self.assertGreater(bus._map_version, v1)
+
+    # due-only crossings
+
+    def _run_modes(self, build, steps):
+        """Logs of the same run ticked every time, lazily, and due-only."""
+        logs = []
+        for mode in ("eager", "lazy", "due_only"):
+            log = []
+            bus = Bus(_FakeProcessor())
+            build(bus, log)
+            bus.set_lazy_ticks(mode != "eager")
+            if mode == "due_only":
+                self.assertTrue(bus.set_due_only(True))
+            for cycles in steps:
+                bus.tick(cycles)
+                log.append("|")
+            bus.sync()
+            logs.append(log)
+        return logs
+
+    def test_due_only_raises_events_in_the_same_ticks_and_order(self):
+        def build(bus, log):
+            bus.add_device(_Recorder("before", log), (0x1000, 0x1000))
+            bus.add_device(_Countdown("a", 7, log), (0x1001, 0x1001))
+            bus.add_device(_Countdown("b", 11, log), (0x1002, 0x1002))
+            bus.add_device(_Countdown("c", 23, log), (0x1003, 0x1003))
+            bus.add_device(_Recorder("after", log), (0x1004, 0x1004))
+        eager, lazy, due_only = self._run_modes(build, [1, 2, 3, 4, 5, 6] * 20)
+        self.assertEqual(lazy, eager)
+        self.assertEqual(due_only, eager)
+
+    def test_due_only_ticks_only_the_due_device(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        a = _Countdown("a", 7, log)
+        b = _Countdown("b", 100, log)
+        bus.add_device(a, (0x1001, 0x1001))
+        bus.add_device(b, (0x1002, 0x1002))
+        bus.set_due_only(True)
+        for _ in range(4):
+            bus.tick(2)                     # a due on the 4th tick
+        self.assertEqual(a.calls, [6, 2])
+        self.assertEqual(b.calls, [])       # not due: still owed
+        bus.sync()
+        self.assertEqual(b.calls, [8])
+        self.assertEqual(log, ["a"])
+
+    def test_notify_keeps_a_driven_device_exact(self):
+        class Driver(_Countdown):
+            """Every period, halves `other`'s period (changes its next_due
+            from outside its tick)."""
+            def __init__(self, name, period, log, other, notify):
+                super().__init__(name, period, log)
+                self.other = other
+                self.notify = notify
+
+            def tick(self, cycles):
+                before = len(self.log)
+                super().tick(cycles)
+                if len(self.log) != before:
+                    self.bus.sync_device(self.other)
+                    self.other.period = max(2, self.other.period // 2)
+                    if self.notify:
+                        self.bus.notify(self.other)
+
+        def run(mode, notify, driver_first):
+            log = []
+            bus = Bus(_FakeProcessor())
+            other = _Countdown("other", 40, log)
+            driver = Driver("driver", 9, log, other, notify)
+            devices = [(driver, 0x1000), (other, 0x1001)]
+            if not driver_first:
+                devices.reverse()
+            for device, address in devices:
+                bus.add_device(device, (address, address))
+            bus.set_lazy_ticks(mode != "eager")
+            bus.set_due_only(mode == "due_only")
+            for cycles in [3, 1, 4, 1, 5, 9, 2, 6] * 12:
+                bus.tick(cycles)
+                log.append("|")
+            bus.sync()
+            return log
+        for driver_first in (True, False):
+            reference = run("eager", True, driver_first)
+            self.assertEqual(run("lazy", True, driver_first), reference)
+            self.assertEqual(run("due_only", True, driver_first), reference)
+
+    def test_sync_device_brings_one_device_up_to_date(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        a = _Countdown("a", 100, log)
+        b = _Countdown("b", 100, log)
+        bus.add_device(a, (0x1001, 0x1001))
+        bus.add_device(b, (0x1002, 0x1002))
+        bus.set_due_only(True)
+        bus.tick(5)
+        bus.tick(6)
+        bus.sync_device(a)
+        self.assertEqual((a.count, b.count), (11, 0))
+        bus.sync()
+        self.assertEqual(b.count, 11)
+
+    def test_due_only_off_by_default_and_counting_devices_stay_exact(self):
+        bus = Bus(_FakeProcessor())
+        self.assertFalse(bus._due_only)
+        log = []
+        mem = MemoryDevice("ram", size=1)
+        bus.add_device(mem, (0x2000, 0x2000))
+        bus.add_device(_Countdown("x", 5, log), (0x1000, 0x1000))
+        bus.set_due_only(True)
+        for _ in range(9):
+            bus.tick(3)
+        self.assertEqual(mem.ticks, 27)
+
     def test_owed_cycles(self):
         log = []
         bus = Bus(_FakeProcessor())

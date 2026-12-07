@@ -28,6 +28,22 @@ class Bus:
         self._due = _NEVER   # owed count at which something is due
         self._due_devices = _NEVER  # the same, for the lazy devices only
 
+        # Due-only crossings: see set_due_only().
+        self._due_only = False
+        self._elapsed = 0     # absolute cycle count at which _owed is 0
+        self._synced = {}     # lazy device -> absolute cycle it is current to
+        self._abs_due = {}    # timed lazy device -> absolute cycle it is due
+        self._order = {}      # device -> registration index
+        self._pass = None     # the due-only pass in progress (devices)
+        self._pass_at = 0
+        self._pass_now = 0
+        self._pass_end = 0
+
+        # Bumped whenever the mapping or the synced addresses change, for
+        # anything that caches per-address facts (Processor.run's operand
+        # table).
+        self._map_version = 0
+
         # Lazy interrupt controller: see set_lazy_interrupts().
         self._lazy_interrupts = False  # asked for
         self._lazy_intc = None         # the controller, while it is lazy
@@ -69,6 +85,7 @@ class Bus:
             raise ValueError("%s: ranges cover %d bytes but device size is %d" %
                              (device.name, register, device.size))
 
+        self._map_version += 1
         if self._syncs_on_access(device):
             for start, end in address_ranges:
                 for address in range(start, end + 1):
@@ -127,6 +144,10 @@ class Bus:
                 device.tick(cycles)
             return
 
+        if self._due_only:
+            self._tick_due_only(cycles)
+            return
+
         if owed < self._due_devices:
             # Only the lazy interrupt controller is due.  Every lazy device
             # is still short of its due point, so ticking the eager devices
@@ -159,16 +180,169 @@ class Bus:
         direct calls to a device's reset(), code or tests that read device
         attributes directly, and devices that call each other."""
         owed = self._owed
-        if owed:
+        if owed or self._due_only:
+            # (due-only: devices not due at the last crossing are behind
+            # even when nothing is owed since it)
             self._flush(owed)
             self.reschedule()
+
+    def sync_device(self, device):
+        """Bring one lazily ticked device up to date, for code that reads its
+        state directly: in a due-only crossing (see set_due_only) the other
+        devices are not ticked, so a device's tick that reads another
+        device's state must call this first.  Without due-only crossings it
+        is sync()."""
+        if not self._due_only:
+            self.sync()
+            return
+        synced = self._synced.get(device)
+        if synced is None:
+            return                      # not lazily ticked
+        if self._pass is not None:
+            self._join_pass(device, synced)
+            return
+        now = self._elapsed + self._owed
+        if now > synced:
+            self._synced[device] = now
+            device.tick(now - synced)
+
+    def notify(self, device):
+        """Re-read `device`'s next_due(): for code that changes a device's
+        next_due other than through its own tick or a synced register
+        access (a device's tick that drives another device, a host-side
+        change).  Without due-only crossings it is reschedule()."""
+        if not self._due_only:
+            self.reschedule()
+            return
+        if device in self._abs_due:
+            if self._pass is not None:
+                self._join_pass(device, self._synced[device])
+            device_due = device.next_due()
+            self._abs_due[device] = _NEVER if device_due is None else \
+                self._synced[device] + device_due
+        self._update_due()
+
+    def _join_pass(self, device, synced):
+        """sync_device/notify of `device` from inside a due-only pass: make
+        it what ticking every device every time would have made it at this
+        point of the instruction.  If its turn in the pass has gone by, it
+        has had this instruction's cycles: bring it to the end.  Otherwise
+        bring it to the instruction's start and give it its turn."""
+        end = self._pass_end
+        if synced >= end:
+            return                      # ticked in this pass already
+        order = self._order
+        if order[device] < order[self._pass[self._pass_at]]:
+            self._synced[device] = end
+            device.tick(end - synced)
+            return
+        now = self._pass_now
+        if now > synced:
+            self._synced[device] = now
+            device.tick(now - synced)
+        if device not in self._pass:
+            rest = self._pass
+            i = self._pass_at + 1
+            while i < len(rest) and order[rest[i]] < order[device]:
+                i += 1
+            rest.insert(i, device)
+
+    def set_due_only(self, enabled):
+        """Tick, at a due instruction, only the lazily ticked devices that
+        are due (off by default).
+
+        Without it, every lazily ticked device is brought up to date and
+        ticked on every due instruction, and every next_due() re-read.  With
+        it, each lazy device carries its own owed count: on a due
+        instruction only the due ones are ticked -- first with the cycles
+        they are owed, then, in registration order with the eager devices
+        and the interrupt controller, with the instruction's cycles -- and
+        only their next_due() is re-read.  sync(), reset() and synced
+        register accesses still bring every device up to date.
+
+        Exact only if devices keep the contract: a device's tick that
+        changes another device's next_due calls notify(other), and one that
+        reads another lazy device's changing state calls sync_device(other)
+        first."""
+        self.sync()
+        self._due_only = bool(enabled)
+        self._build_schedule()
+        return self._due_only
+
+    def _due_only_state(self):
+        now = self._elapsed + self._owed
+        self._synced = {device: now for device in self._lazy}
+        self._abs_due = {device: _NEVER for device in self._timed}
+        self._order = {device: i for i, device in enumerate(self._all_devices)}
+
+    def _update_due(self):
+        due = min(self._abs_due.values()) if self._abs_due else _NEVER
+        intc = self._lazy_intc
+        if intc is not None:
+            intc_due = intc.lazy_next_due()
+            if intc_due is not None:
+                due = min(due, self._elapsed + self._owed + intc_due)
+        due -= self._elapsed
+        self._due = due if due > 0 else 0
+        self._due_devices = self._due
+
+    def _tick_due_only(self, cycles):
+        """The due instruction in due-only mode (see set_due_only)."""
+        now = self._elapsed + self._owed
+        end = now + cycles
+        synced = self._synced
+        abs_due = self._abs_due
+        due = [d for d in self._timed if abs_due[d] <= end]
+        for device in due:
+            prior = now - synced[device]
+            if prior:
+                device.tick(prior)
+        for device in self._counted:
+            device._ticks += end - self._elapsed
+        for device in due:
+            synced[device] = now
+        passing = self._eager + due
+        if self._lazy_intc is not None:
+            passing.append(self._lazy_intc)
+        passing.sort(key=self._order.__getitem__)
+        self._owed = 0
+        self._elapsed = end
+        self._pass = passing
+        self._pass_now = now
+        self._pass_end = end
+        try:
+            self._pass_at = 0
+            while self._pass_at < len(passing):
+                device = passing[self._pass_at]
+                device.tick(cycles)
+                if device in synced:
+                    synced[device] = end
+                self._pass_at += 1
+        finally:
+            self._pass = None
+        for device in passing:
+            if device in abs_due:
+                device_due = device.next_due()
+                abs_due[device] = _NEVER if device_due is None else \
+                    end + device_due
+        self._update_due()
 
     def _flush(self, owed):
         """Tick the lazily ticked devices with `owed` cycles.  A device that
         keeps BaseDevice.tick only counts, so its count is added directly."""
         self._owed = 0
-        for device in self._called:
-            device.tick(owed)
+        if self._due_only:
+            now = self._elapsed + owed
+            synced = self._synced
+            for device in self._called:
+                prior = now - synced[device]
+                if prior:
+                    synced[device] = now
+                    device.tick(prior)
+            self._elapsed = now
+        else:
+            for device in self._called:
+                device.tick(owed)
         for device in self._counted:
             device._ticks += owed
 
@@ -178,13 +352,21 @@ class Bus:
         left at 0 so that the next tick() re-reads it if nothing else
         does."""
         owed = self._owed
-        if owed:
+        if owed or self._due_only:
             self._flush(owed)
             self._due = 0
             self._due_devices = 0
 
     def reschedule(self):
         """Re-read every lazily ticked device's next_due()."""
+        if self._due_only:
+            synced = self._synced
+            for device in self._timed:
+                device_due = device.next_due()
+                self._abs_due[device] = _NEVER if device_due is None else \
+                    synced[device] + device_due
+            self._update_due()
+            return
         due = _NEVER
         for device in self._timed:
             device_due = device.next_due()
@@ -222,6 +404,7 @@ class Bus:
         for address in range(self.ADDRESS_SPACE_SIZE):
             if self._devices_by_address[address] is device:
                 self._sync_at[address] = sync
+        self._map_version += 1
         self.reschedule()
 
     def set_lazy_interrupts(self, enabled):
@@ -327,6 +510,8 @@ class Bus:
         self._called = [d for d in self._lazy if d not in self._counted]
         self._timed = [d for d in self._lazy
                        if getattr(d, "next_due", None) is not None]
+        if self._due_only:
+            self._due_only_state()
         self.reschedule()
 
     # data operations
