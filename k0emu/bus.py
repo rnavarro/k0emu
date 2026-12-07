@@ -1,5 +1,8 @@
 from k0emu.devices import BaseDevice
 
+# Owed-cycle count at which no lazily ticked device is due.
+_NEVER = 1 << 62
+
 
 class Bus:
     ADDRESS_SPACE_SIZE = 2**16  # 64K address space
@@ -12,6 +15,16 @@ class Bus:
         self._all_devices = []
         self._intc = None
         self.pending_interrupt = None
+
+        # Lazy ticking: see tick().
+        self._lazy_ticks = True
+        self._sync_at = [False] * self.ADDRESS_SPACE_SIZE
+        self._schedule = []  # (device, eager) for every device, in order
+        self._eager = []     # devices ticked on every call to tick()
+        self._lazy = []      # devices whose cycles are held back
+        self._timed = []     # lazy devices that define next_due()
+        self._owed = 0       # cycles the lazy devices have not seen yet
+        self._due = _NEVER   # owed count at which a lazy device is due
 
     def __getitem__(self, address):
         return self.read(address)
@@ -49,8 +62,20 @@ class Bus:
             raise ValueError("%s: ranges cover %d bytes but device size is %d" %
                              (device.name, register, device.size))
 
+        # Devices need not derive from BaseDevice; one without these
+        # attributes is ticked on every instruction, as before.
+        sync = getattr(device, "sync_on_access", None)
+        if sync is None:
+            sync = getattr(device, "next_due", None) is not None
+        if sync:
+            for start, end in address_ranges:
+                for address in range(start, end + 1):
+                    self._sync_at[address] = True
+
+        self.sync()
         device.bus = self
         self._all_devices.append(device)
+        self._build_schedule()
 
     def device(self, name):
         """Get a device by name."""
@@ -76,15 +101,77 @@ class Bus:
         return entries
 
     def reset(self):
+        self.sync()
         self.pending_interrupt = None
         for device in self._all_devices:
             device.reset()
         self.processor.reset()
+        self.reschedule()
 
     def tick(self, cycles):
-        """Inform all devices that cycles have elapsed."""
+        """Inform all devices that cycles have elapsed.
+
+        Devices that are due, or that tick on every instruction, are ticked
+        now.  The others (see BaseDevice.next_due) are owed the cycles until
+        the first of them is due, and then every device is ticked in
+        registration order, the owed ones with everything they are owed, so
+        the instruction that makes a device due sees the same ticks in the
+        same order as if all of them had been ticked every time."""
+        owed = self._owed + cycles
+        if owed < self._due:
+            self._owed = owed
+            for device in self._eager:
+                device.tick(cycles)
+            return
+
+        self._owed = 0
+        for device, eager in self._schedule:
+            device.tick(cycles if eager else owed)
+        self.reschedule()
+
+    def sync(self):
+        """Tick the lazily ticked devices with the cycles they are owed, so
+        that their state is current.  Anything that reads or changes a
+        device's state other than through the bus must call this first, and
+        reschedule() after a change."""
+        owed = self._owed
+        if owed:
+            self._owed = 0
+            for device in self._lazy:
+                device.tick(owed)
+            self.reschedule()
+
+    def reschedule(self):
+        """Re-read every lazily ticked device's next_due()."""
+        due = _NEVER
+        for device in self._timed:
+            device_due = device.next_due()
+            if device_due is not None and device_due < due:
+                due = device_due
+        self._due = due
+
+    def set_lazy_ticks(self, enabled):
+        """Turn lazy ticking on (the default) or off.  With it off, every
+        device is ticked on every instruction."""
+        self.sync()
+        self._lazy_ticks = enabled
+        self._build_schedule()
+
+    def _build_schedule(self):
+        schedule = []
         for device in self._all_devices:
-            device.tick(cycles)
+            timed = getattr(device, "next_due", None) is not None
+            eager = not self._lazy_ticks or (
+                not timed and type(device).tick is not BaseDevice.tick)
+            if isinstance(device, BaseDevice):
+                device._lazy = not eager
+            schedule.append((device, eager))
+        self._schedule = schedule
+        self._eager = [d for d, eager in schedule if eager]
+        self._lazy = [d for d, eager in schedule if not eager]
+        self._timed = [d for d in self._lazy
+                       if getattr(d, "next_due", None) is not None]
+        self.reschedule()
 
     # data operations
 
@@ -94,11 +181,21 @@ class Bus:
     def read(self, address):
         device = self._devices_by_address[address]
         register = self._device_registers_by_address[address]
+        if self._sync_at[address]:
+            self.sync()
+            value = device.read(register)
+            self.reschedule()
+            return value
         return device.read(register)
 
     def write(self, address, value):
         device = self._devices_by_address[address]
         register = self._device_registers_by_address[address]
+        if self._sync_at[address]:
+            self.sync()
+            device.write(register, value)
+            self.reschedule()
+            return
         device.write(register, value)
 
     # interrupts
