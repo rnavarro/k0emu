@@ -225,15 +225,26 @@ census counts.  These pin the semantics the bench depends on.
 - **Missing calls, now in the API:**
   - `reset()`, with `Machine.reset` semantics;
   - `memory_map()`;
-  - fast-forward control (see above).
+  - fast-forward control: enable or disable per engine or per run (the bench
+    enables it per test or file fixture, never in shared constructors).  An
+    external peer can declare its horizon, as `fastforward_horizon` and
+    `next_due` do today.  Guarantee: identical full state at the same cycle,
+    skipped or not, as the derate check proves today.
+- **State identity:** `state_hash()` (and a canonical `state_dump()`) covering
+  RAM, flash, SFRs, device fields, the CPU, and pending events and injections.
+  It has a documented exclusion list (bookkeeping such as `total_steps`, the
+  interrupt controller's scan cache and `_lazy`), so byte-identity stays
+  checkable between the Python and Rust engines.  The emulator-change gates
+  compare it and the dispatch log at checkpoints.
 - **Device fields:** besides scalars, arrays (`eeprom.mem`), append-only logs
   (`tx_bytes`, `rs485.bus_bytes`, peer request/reply logs, with clear()), test
   knobs (`wdte.counting`, `tm00._tm`, `_latch`, `_mode`), and peer commands
   (`send`, `send_raw`, `send_periodic`, `script`, `stop`).
 - **Pair:** `Pair.run(until_time=, max_steps=)` returns an Exit naming the
-  engine, behind-first stepping, ties to MWH089, rescaling on a clock
-  generation change, and a `link()` with `invert=`, release on input mode and
-  an edge log.  `delay=0` is exactly today's behaviour.
+  engine.  Contract: the board that is behind in emulated time steps, one
+  instruction at a time, with ties going to MWH089, and the scale is recomputed
+  when either clock's generation changes.  `link()` has `invert=`, release on
+  input mode and an edge log.  `delay=0` is exactly today's `LinkPair`.
 - **Traces:**
   - caller-owned shared buffers, shareable across engines (one bitmap per image
     kind, as the coverage tools use today);
@@ -247,7 +258,8 @@ census counts.  These pin the semantics the bench depends on.
   list.
 - **Build identity (blocking):**
   - The engine exposes `build_digest()`: the content hash of the loaded native
-    library plus the reference engine's source tree hash.
+    library plus the reference engine's source tree hash.  Today this is
+    `k0emu.identity.build_digest(native_library=None)`, in the k0board pin.
   - Every bench cache key includes it: pccov_filecache, the OEM cache, the
     harness cache, the mutant cache and affected-tests.  Then a Rust change can
     never replay a stale verdict.
@@ -256,7 +268,8 @@ census counts.  These pin the semantics the bench depends on.
 
 1. This document; frozen once the test-bench contract above is agreed.
 2. `build_digest()`, and its use in every bench cache key (blocking).
-3. A bench-side `Machine` facade over **today's Python engine**, implementing
+3. A bench-side `Machine` facade (hp repo; hvac-control-0b's lanes own it, with
+   k0emu reviewing against this contract) over **today's Python engine**, implementing
    this API: watches, exec watch, the in-instruction components, injection,
    events, reset and snapshot.  The hp tests move onto it with outcomes
    identical, while the engine underneath is unchanged.  Swapping the Rust
