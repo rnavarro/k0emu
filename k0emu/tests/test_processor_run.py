@@ -23,12 +23,33 @@ class _Stopper(BaseDevice):
             self.proc.stop()
 
 
+class _Timer(BaseDevice):
+    """Raises INTP1 every `period` cycles.  Defines next_due(), so a bus
+    that ticks lazily holds its cycles back."""
+
+    def __init__(self, period):
+        super().__init__("timer")
+        self.size = 1
+        self.period = period
+        self.count = 0
+
+    def next_due(self):
+        return self.period - self.count
+
+    def tick(self, cycles):
+        self.count += cycles
+        while self.count >= self.period:
+            self.count -= self.period
+            self.bus.interrupt(self, 0)
+
+
 # 0000: reset vector -> 0100, INTP0 vector (0006) -> 0200
 # 0100: EI; NOP x 4; BR !0100h
 # 0200: NOP; RETI
 _PROGRAM = {
     0x0000: [0x00, 0x01],
-    0x0006: [0x00, 0x02],
+    0x0006: [0x00, 0x02, 0x20, 0x02],
+    0x0220: [0x00, 0x00, 0x8F],
     0x0100: [0x7A, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x9B, 0x00, 0x01],
     0x0200: [0x00, 0x8F],
     # 0300: EI; HALT; NOP; BR !0300h (started by setting pc)
@@ -36,7 +57,7 @@ _PROGRAM = {
 }
 
 
-def _make_processor(stop_at=None):
+def _make_processor(stop_at=None, timer=None):
     proc = Processor()
     mem = MemoryDevice("test_memory", size=0xFFD0)
     proc.bus.add_device(mem, (0x0000, 0xFFCF))
@@ -47,6 +68,10 @@ def _make_processor(stop_at=None):
     proc.bus.set_interrupt_controller(intc)
     dev = _TestPeripheral()
     intc.connect(dev, _TestPeripheral.INT_0, InterruptControllerDevice.INTP0)
+    if timer is not None:
+        t = _Timer(timer)
+        proc.bus.add_device(t, (0xFFD1, 0xFFD1))
+        intc.connect(t, 0, InterruptControllerDevice.INTP1)
     for address, code in _PROGRAM.items():
         for i, byte in enumerate(code):
             mem.write(address + i, byte)
@@ -85,6 +110,25 @@ class RunTests(unittest.TestCase):
                     intc.interrupt(dev, _TestPeripheral.INT_0)
             states.append(_state(proc, mem))
         return states
+
+    def test_run_matches_step_with_a_lazily_ticked_timer(self):
+        states = []
+        for use_run in (False, True):
+            proc, mem, intc, _ = _make_processor(stop_at=0, timer=29)
+            intc.write(intc.MK0L, 0xF9)  # INTP0 and INTP1 unmasked
+            if use_run:
+                done = 0
+                for chunk in (1, 7, 100, 333, 59):
+                    done += proc.run(chunk)
+                self.assertEqual(done, 500)
+            else:
+                for _ in range(500):
+                    proc.step()
+            sync = getattr(proc.bus, "sync", None)  # a lazily ticking bus
+            if sync is not None:
+                sync()
+            states.append(_state(proc, mem))
+        self.assertEqual(states[1], states[0])
 
     def test_run_matches_step(self):
         by_step, by_run = self._both(40)

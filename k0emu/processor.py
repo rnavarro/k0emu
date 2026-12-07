@@ -152,6 +152,15 @@ class Processor:
         self._stop = False
         done = 0
         opcodes = self._opcodes_unprefixed
+
+        # With k0emu's own lazily ticking Bus, do the common case of its
+        # tick() here: no lazy device due, so only the cycles are owed and
+        # the eager devices ticked.  Any other bus (a subclass with its own
+        # tick, a proxy put in its place) gets tick() as usual.
+        fast_bus = self.bus
+        if not (type(fast_bus).tick is _BUS_TICK
+                and hasattr(fast_bus, "_due")):
+            fast_bus = None
         try:
             while done < max_steps:
                 if until_cycle is not None and \
@@ -164,8 +173,19 @@ class Processor:
                 self._inst_cycles = 0
                 opcode = self._consume_byte()
                 opcodes[opcode](opcode)
-                self._total_cycles += self._inst_cycles
-                self.bus.tick(self._inst_cycles)
+                cycles = self._inst_cycles
+                self._total_cycles += cycles
+                bus = self.bus
+                if bus is fast_bus:
+                    owed = bus._owed + cycles
+                    if owed < bus._due:
+                        bus._owed = owed
+                        for device in bus._eager:
+                            device.tick(cycles)
+                    else:
+                        bus.tick(cycles)
+                else:
+                    bus.tick(cycles)
                 if self._halt_rewind_pending:
                     self._halt_rewind_pending = False
                     if self.bus.pending_interrupt is None:
@@ -3051,6 +3071,7 @@ class RegisterPairs:
     HL = 3
 
 _STEP = Processor.step
+_BUS_TICK = Bus.tick
 
 
 class Flags:
