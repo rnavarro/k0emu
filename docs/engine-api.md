@@ -117,6 +117,21 @@ Python handles it and resumes.
   - no `HashMap` or `HashSet` iteration on any path that affects state or
     event order (use `BTreeMap` or `Vec`);
   - no host clock, no randomness and no threads inside a run.
+- **Scheduler contract** (k0board's due-only contract work, `k0board/tests/due_contract.py`):
+  - only the due devices are ticked at a due point;
+  - `notify(device)` after a change to another device's `next_due`;
+  - per-device `sync_device` before any direct read or change of another device's
+    state.  A whole-bus sync inside a tick double-ticks, so the device context
+    offers only the per-device form;
+  - the X1 clock switch syncs every lazy device before the ratio change, then
+    reschedules;
+  - `next_due` is pure: it uses peeks, with no reporting side effects;
+  - the permitted cross-device reads are the `ALLOWED` list there, with
+    reasons;
+  - UART0 to RS-485 goes through tx listeners (sync before, notify after).
+  - In Python this mode costs more than it saves (k0board measured 0.86-0.92x),
+    so it lives in Rust; k0emu's Python bus keeps it as the executable
+    definition (`Bus.set_due_only`).
 - **Pair stepping:** it reproduces `LinkPair.run_for` exactly.  The machine that
   is behind on emulated time steps, with the same tie rule, and segments change
   on fCPU writes.  The gate is the 21,985,660 pair anchor.
