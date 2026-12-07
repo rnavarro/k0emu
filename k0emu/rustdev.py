@@ -31,24 +31,24 @@ typedef struct k0e_handle k0e_handle;
 void k0e_dev_free(k0e_handle *h);
 k0e_handle *k0e_dev_clone(k0e_handle *h);
 int32_t k0e_dev_read(k0e_handle *h, uint32_t reg, const int64_t *inp, size_t ninp,
-                     k0e_effect *fx, size_t cap, size_t *nfx, uint8_t *out);
+                     size_t *nfx, int64_t *out);
 int32_t k0e_dev_write(k0e_handle *h, uint32_t reg, uint8_t value, const int64_t *inp,
-                      size_t ninp, k0e_effect *fx, size_t cap, size_t *nfx);
+                      size_t ninp, size_t *nfx);
 int32_t k0e_dev_tick(k0e_handle *h, int64_t cycles, const int64_t *inp, size_t ninp,
-                     k0e_effect *fx, size_t cap, size_t *nfx);
+                     size_t *nfx);
 int32_t k0e_dev_next_due(k0e_handle *h, const int64_t *inp, size_t ninp);
 int32_t k0e_dev_call(k0e_handle *h, const uint8_t *name, size_t nlen,
                      const int64_t *args, size_t nargs, const int64_t *inp, size_t ninp,
-                     k0e_effect *fx, size_t cap, size_t *nfx);
+                     size_t *nfx);
+const k0e_effect *k0e_dev_effects(k0e_handle *h, size_t *len);
 int32_t k0e_dev_fields(k0e_handle *h);
 int32_t k0e_dev_set(k0e_handle *h, const uint8_t *name, size_t nlen, int32_t kind,
                     int64_t value, int64_t den);
 const uint8_t *k0e_dev_text(k0e_handle *h, int32_t error, size_t *len);
 """
 
-OK, ERROR, PANIC, EFFECTS_FULL = 0, 1, 2, 3
+OK, ERROR, PANIC = 0, 1, 2
 EFFECT_INTERRUPT = 1
-_EFFECTS = 16
 
 _LIBS = {}
 
@@ -106,9 +106,8 @@ class RustDevice(BaseDevice):
         if handle == self._ffi.NULL:
             raise NativeError("%s: native constructor failed" % self.name)
         self._handle = self._ffi.gc(handle, self._lib.k0e_dev_free)
-        self._fx = self._ffi.new("k0e_effect[]", _EFFECTS)
         self._nfx = self._ffi.new("size_t *")
-        self._out = self._ffi.new("uint8_t *")
+        self._out = self._ffi.new("int64_t *")
 
     # -- inputs and effects ---------------------------------------------------
 
@@ -128,15 +127,15 @@ class RustDevice(BaseDevice):
     def _check(self, code):
         if code == OK:
             return
-        if code == EFFECTS_FULL:
-            raise NativeError("%s: more than %d effects in one call"
-                              % (self.name, _EFFECTS))
         raise NativeError("%s: %s" % (self.name, self._text(error=1)))
 
     def _apply(self):
         """Apply the call's effects, in emission order."""
-        fx = self._fx
-        for i in range(self._nfx[0]):
+        n = self._nfx[0]
+        if not n:
+            return
+        fx = self._lib.k0e_dev_effects(self._handle, self._nfx)
+        for i in range(n):
             effect = fx[i]
             if effect.kind == EFFECT_INTERRUPT:
                 self.bus.interrupt(self, self.interrupts[effect.a])
@@ -150,8 +149,7 @@ class RustDevice(BaseDevice):
         self._check_bounds(register)
         inp = self.inputs()
         self._check(self._lib.k0e_dev_read(self._handle, register, inp,
-                                           len(inp), self._fx, _EFFECTS,
-                                           self._nfx, self._out))
+                                           len(inp), self._nfx, self._out))
         self._apply()
         return self._out[0]
 
@@ -159,15 +157,13 @@ class RustDevice(BaseDevice):
         self._check_bounds(register)
         inp = self.inputs()
         self._check(self._lib.k0e_dev_write(self._handle, register, value,
-                                            inp, len(inp), self._fx,
-                                            _EFFECTS, self._nfx))
+                                            inp, len(inp), self._nfx))
         self._apply()
 
     def tick(self, cycles):
         inp = self.inputs()
         self._check(self._lib.k0e_dev_tick(self._handle, cycles, inp,
-                                           len(inp), self._fx, _EFFECTS,
-                                           self._nfx))
+                                           len(inp), self._nfx))
         self._apply()
 
     def next_due(self):
@@ -182,8 +178,7 @@ class RustDevice(BaseDevice):
         name = method.encode("ascii")
         self._check(self._lib.k0e_dev_call(self._handle, name, len(name),
                                            list(args), len(args), inp,
-                                           len(inp), self._fx, _EFFECTS,
-                                           self._nfx))
+                                           len(inp), self._nfx))
         self._apply()
         return decode(json.loads(self._text()))
 
@@ -215,7 +210,7 @@ class RustDevice(BaseDevice):
 
     # -- copying -----------------------------------------------------------------
 
-    _NATIVE = ("_handle", "_fx", "_nfx", "_out", "_ffi", "_lib")
+    _NATIVE = ("_handle", "_nfx", "_out", "_ffi", "_lib")
 
     def __deepcopy__(self, memo):
         import copy
@@ -231,7 +226,6 @@ class RustDevice(BaseDevice):
         if handle == self._ffi.NULL:
             raise NativeError("%s: native clone failed" % self.name)
         twin._handle = self._ffi.gc(handle, self._lib.k0e_dev_free)
-        twin._fx = self._ffi.new("k0e_effect[]", _EFFECTS)
         twin._nfx = self._ffi.new("size_t *")
-        twin._out = self._ffi.new("uint8_t *")
+        twin._out = self._ffi.new("int64_t *")
         return twin

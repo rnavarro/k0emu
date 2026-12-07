@@ -124,7 +124,9 @@ pub fn err<T>(msg: impl Into<String>) -> Result<T> {
 /// ports, call for call; `inputs` carries the cross-device reads the model
 /// makes (its proxy documents their order).
 pub trait Device: Send {
-    fn read(&mut self, register: u32, inputs: &[i64], fx: &mut Effects) -> Result<u8>;
+    /// The model's read() result.  An i64, not a byte: a model can return
+    /// more than 0xFF (the bus then fails as it does for the model).
+    fn read(&mut self, register: u32, inputs: &[i64], fx: &mut Effects) -> Result<i64>;
     fn write(&mut self, register: u32, value: u8, inputs: &[i64], fx: &mut Effects) -> Result<()>;
     fn tick(&mut self, cycles: i64, inputs: &[i64], fx: &mut Effects) -> Result<()>;
     fn next_due(&self, inputs: &[i64]) -> Result<Option<i128>>;
@@ -166,11 +168,15 @@ pub struct Handle {
     pub device: Box<dyn Device>,
     pub buffer: String,
     pub error: String,
+    /// The last call's effects, in emission order (read with k0e_dev_effects).
+    pub effects: Vec<Effect>,
 }
 
 impl Handle {
     pub fn new(device: Box<dyn Device>) -> *mut Handle {
-        Box::into_raw(Box::new(Handle { device, buffer: String::new(), error: String::new() }))
+        Box::into_raw(Box::new(Handle {
+            device, buffer: String::new(), error: String::new(), effects: Vec::new(),
+        }))
     }
 }
 
@@ -188,19 +194,27 @@ macro_rules! export_device_api {
         mod __k0e_device_api {
             use std::panic::{catch_unwind, AssertUnwindSafe};
             use std::slice;
-            use $crate::{Effect, Effects, Handle, Value, EFFECTS_FULL, ERROR, OK, PANIC};
+            use $crate::{Effect, Effects, Handle, Value, ERROR, OK, PANIC};
 
             unsafe fn inputs<'a>(p: *const i64, n: usize) -> &'a [i64] {
                 if p.is_null() || n == 0 { &[] } else { slice::from_raw_parts(p, n) }
             }
 
-            unsafe fn emit(fx: &Effects, out: *mut Effect, cap: usize, n: *mut usize) -> i32 {
+            /// Keep the call's effects on the handle (no capacity limit: the
+            /// device has already changed, so none may be dropped) and report
+            /// how many there are.
+            unsafe fn emit(handle: &mut Handle, fx: Effects, n: *mut usize) -> i32 {
                 if !n.is_null() { *n = fx.list.len(); }
-                if fx.list.len() > cap { return EFFECTS_FULL; }
-                if !fx.list.is_empty() {
-                    slice::from_raw_parts_mut(out, fx.list.len()).copy_from_slice(&fx.list);
-                }
+                handle.effects = fx.list;
                 OK
+            }
+
+            /// The last call's effects (valid until the next call on `h`).
+            #[no_mangle]
+            pub unsafe extern "C" fn k0e_dev_effects(h: *mut Handle, len: *mut usize) -> *const Effect {
+                if h.is_null() { return std::ptr::null(); }
+                *len = (*h).effects.len();
+                (*h).effects.as_ptr()
             }
 
             fn guard<F: FnOnce() -> i32>(h: *mut Handle, f: F) -> i32 {
@@ -234,12 +248,12 @@ macro_rules! export_device_api {
 
             #[no_mangle]
             pub unsafe extern "C" fn k0e_dev_read(h: *mut Handle, reg: u32, inp: *const i64, ninp: usize,
-                                                  fx: *mut Effect, cap: usize, nfx: *mut usize, out: *mut u8) -> i32 {
+                                                  nfx: *mut usize, out: *mut i64) -> i32 {
                 guard(h, || {
                     let handle = &mut *h;
                     let mut effects = Effects::default();
                     match handle.device.read(reg, inputs(inp, ninp), &mut effects) {
-                        Ok(v) => { *out = v; emit(&effects, fx, cap, nfx) }
+                        Ok(v) => { *out = v; emit(handle, effects, nfx) }
                         Err(e) => { handle.error = e.0; ERROR }
                     }
                 })
@@ -247,12 +261,12 @@ macro_rules! export_device_api {
 
             #[no_mangle]
             pub unsafe extern "C" fn k0e_dev_write(h: *mut Handle, reg: u32, value: u8, inp: *const i64, ninp: usize,
-                                                   fx: *mut Effect, cap: usize, nfx: *mut usize) -> i32 {
+                                                   nfx: *mut usize) -> i32 {
                 guard(h, || {
                     let handle = &mut *h;
                     let mut effects = Effects::default();
                     match handle.device.write(reg, value, inputs(inp, ninp), &mut effects) {
-                        Ok(()) => emit(&effects, fx, cap, nfx),
+                        Ok(()) => emit(handle, effects, nfx),
                         Err(e) => { handle.error = e.0; ERROR }
                     }
                 })
@@ -260,12 +274,12 @@ macro_rules! export_device_api {
 
             #[no_mangle]
             pub unsafe extern "C" fn k0e_dev_tick(h: *mut Handle, cycles: i64, inp: *const i64, ninp: usize,
-                                                  fx: *mut Effect, cap: usize, nfx: *mut usize) -> i32 {
+                                                  nfx: *mut usize) -> i32 {
                 guard(h, || {
                     let handle = &mut *h;
                     let mut effects = Effects::default();
                     match handle.device.tick(cycles, inputs(inp, ninp), &mut effects) {
-                        Ok(()) => emit(&effects, fx, cap, nfx),
+                        Ok(()) => emit(handle, effects, nfx),
                         Err(e) => { handle.error = e.0; ERROR }
                     }
                 })
@@ -288,7 +302,7 @@ macro_rules! export_device_api {
             #[no_mangle]
             pub unsafe extern "C" fn k0e_dev_call(h: *mut Handle, name: *const u8, nlen: usize,
                                                   args: *const i64, nargs: usize, inp: *const i64, ninp: usize,
-                                                  fx: *mut Effect, cap: usize, nfx: *mut usize) -> i32 {
+                                                  nfx: *mut usize) -> i32 {
                 guard(h, || {
                     let handle = &mut *h;
                     let method = match std::str::from_utf8(slice::from_raw_parts(name, nlen)) {
@@ -301,7 +315,7 @@ macro_rules! export_device_api {
                             let mut s = String::new();
                             v.to_json(&mut s);
                             handle.buffer = s;
-                            emit(&effects, fx, cap, nfx)
+                            emit(handle, effects, nfx)
                         }
                         Err(e) => { handle.error = e.0; ERROR }
                     }
