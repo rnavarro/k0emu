@@ -48,7 +48,22 @@ class Processor:
         self._inst_cycles = 0
         self.run_state = RunState.RUNNING
 
+    # Coverage hook: a bytearray of 0x10000 (or anything indexable by PC) in
+    # which step() sets pc_trace[pc] = 1 before each instruction, so that a
+    # coverage tool need not replace step().  None: off.
+    pc_trace = None
+
+    # Set by stop(); see run().
+    _stop = False
+
+    # Instructions completed by the last run() when step() raised.
+    steps_run = 0
+
     def step(self):
+        trace = self.pc_trace
+        if trace is not None:
+            trace[self.pc] = 1
+
         # running while executing any instruction
         self.run_state = RunState.RUNNING
 
@@ -97,6 +112,10 @@ class Processor:
         if not (psw & Flags.ISP) and not pending.high_priority:
             return
 
+        self._dispatch(psw, pending)
+
+    def _dispatch(self, psw, pending):
+        """Acknowledge and enter the pending interrupt."""
         self.bus.acknowledge_interrupt(pending)
         self._push(psw)
         psw &= ~Flags.IE
@@ -108,6 +127,108 @@ class Processor:
         self.write_psw(psw)
         self._push_word(self.pc)
         self.pc = self.read_memory_word(pending.vector_address)
+
+    def run(self, max_steps, until_cycle=None, stop_pcs=None):
+        """Execute up to max_steps instructions, each one exactly as a call
+        to step() would, and return the number executed.
+
+        The run is the same as this loop, and stops at the same instruction:
+
+            for done in range(max_steps):
+                if until_cycle is not None and total_cycles >= until_cycle:
+                    break                 # read live, before every instruction
+                step()
+                if stop() was called during that step():
+                    break
+                if stop_pcs is not None and pc in stop_pcs:
+                    break                 # pc as step() left it, after any
+                                          # interrupt dispatch
+
+        total_cycles is read before every instruction, so cycles added by
+        add_cycles() during the run count.  stop() requests made before the
+        run starts are discarded: the flag is cleared when run() starts.
+
+        If step() raises, the exception propagates, steps_run holds the
+        number of instructions completed before the one that raised, and a
+        stop() made during that instruction does not carry over (the next
+        run() clears it); the caller acts on its own record of why it asked.
+
+        step() is looked up for every instruction, so a step() replaced on
+        the class or on the instance (a tracer, a coverage wrapper) still
+        sees every instruction."""
+        if "step" in self.__dict__ or type(self).step is not _STEP:
+            return self._run_stepping(max_steps, until_cycle, stop_pcs)
+
+        # The body of step(), inlined.  Keep the two the same; the tests
+        # compare them.
+        self._stop = False
+        done = 0
+        opcodes = self._opcodes_unprefixed
+        try:
+            while done < max_steps:
+                if until_cycle is not None and \
+                        self._total_cycles >= until_cycle:
+                    break
+                trace = self.pc_trace
+                if trace is not None:
+                    trace[self.pc] = 1
+                self.run_state = RunState.RUNNING
+                self._inst_cycles = 0
+                opcode = self._consume_byte()
+                opcodes[opcode](opcode)
+                self._total_cycles += self._inst_cycles
+                self.bus.tick(self._inst_cycles)
+                if self._halt_rewind_pending:
+                    self._halt_rewind_pending = False
+                    if self.bus.pending_interrupt is None:
+                        self.pc -= 2
+                        self.run_state = RunState.HALTED
+                if self._interrupt_delayed:
+                    self._interrupt_delayed = False
+                else:
+                    psw = self.read_psw()
+                    if psw & Flags.IE:
+                        pending = self.bus.pending_interrupt
+                        if pending is not None and (
+                                (psw & Flags.ISP) or pending.high_priority):
+                            self._dispatch(psw, pending)
+                done += 1
+                if self._stop:
+                    break
+                if stop_pcs is not None and self.pc in stop_pcs:
+                    break
+        except BaseException:
+            self.steps_run = done
+            raise
+        self._stop = False
+        return done
+
+    def _run_stepping(self, max_steps, until_cycle, stop_pcs):
+        """run() through a replaced step()."""
+        self._stop = False
+        done = 0
+        try:
+            while done < max_steps:
+                if until_cycle is not None and \
+                        self._total_cycles >= until_cycle:
+                    break
+                self.step()
+                done += 1
+                if self._stop:
+                    break
+                if stop_pcs is not None and self.pc in stop_pcs:
+                    break
+        except BaseException:
+            self.steps_run = done
+            raise
+        self._stop = False
+        return done
+
+    def stop(self):
+        """End the current run() after the instruction in progress.  For
+        devices and host code that must act between two instructions (an
+        internal reset, a changed clock)."""
+        self._stop = True
 
     def _check_interrupt_hold(self, address):
         """Set interrupt hold if the address is PSW or an interrupt
@@ -2944,6 +3065,9 @@ class RegisterPairs:
     BC = 1
     DE = 2
     HL = 3
+
+_STEP = Processor.step
+
 
 class Flags:
     CY     = 2**0
