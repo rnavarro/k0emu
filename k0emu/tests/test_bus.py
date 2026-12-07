@@ -358,6 +358,52 @@ class BusTests(unittest.TestCase):
         self.assertEqual(run(False)[3], 6)
         self.assertEqual(run(True)[3], 6)
 
+    def test_synced_access_reads_next_due_once(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        dev = _Countdown("x", 100, log)
+        calls = []
+
+        def next_due():
+            calls.append(1)
+            return dev.period - dev.count
+        dev.next_due = next_due
+        bus.add_device(dev, (0x1000, 0x1000))
+        bus.tick(3)
+        del calls[:]
+        bus.read(0x1000)
+        self.assertEqual(len(calls), 1)
+        del calls[:]
+        bus.tick(1)
+        bus.write(0x1000, 50)
+        self.assertEqual(len(calls), 1)
+
+    def test_counting_device_with_a_replaced_tick_still_gets_calls(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        mem = MemoryDevice("ram", size=1)
+        calls = []
+        mem.tick = calls.append
+        bus.add_device(mem, (0x2000, 0x2000))
+        bus.add_device(_Countdown("x", 5, log), (0x1000, 0x1000))
+        bus.tick(3)
+        bus.tick(3)
+        self.assertEqual(calls, [3, 3])  # owed 3, then the due tick's 3
+
+    def test_counting_device_counts_without_tick_calls(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        mem = MemoryDevice("ram", size=1)
+        bus.add_device(mem, (0x2000, 0x2000))
+        bus.add_device(_Countdown("x", 5, log), (0x1000, 0x1000))
+        self.assertEqual(bus._counted, [mem])
+        bus.tick(3)
+        bus.tick(3)
+        self.assertEqual(mem.ticks, 6)
+        bus.tick(1)
+        bus.sync()
+        self.assertEqual(mem.ticks, 7)
+
     def test_owed_cycles(self):
         log = []
         bus = Bus(_FakeProcessor())
