@@ -34,6 +34,10 @@ Python handles it and resumes.
 - **Build.**
   - `Engine.build(spec, images)` builds a board from **data**: part, memory map,
     peripherals and their options, pin wiring, and peers with their parameters.
+  - The data must express any memory map and any subset of peripherals, not
+    only the two boards.  k0board's unit tests and conformance probes build
+    bare KC2 specs with custom MemoryRegion lists and hand-assembled programs
+    (test_watchdog, test_extint, families/kc2/probes.py).
   - Image preparation stays Python and runs on the bytes before build: block-0
     synthesis, image checks, fingerprints.
   - Today's spec builders become generators of the data.
@@ -48,8 +52,16 @@ Python handles it and resumes.
     - `WATCH`, `EVENT`, `RESET`;
     - `HIDDEN_ROM`: a flash self-programming call.  Python services it, with
       Table 25-13 timing and the watchdog running through it, until the library
-      is ported;
-    - `ERROR`.
+      is ported.  To service it Python has:
+      - `advance(cycles, stop=)`: adds CPU cycles and ticks devices without
+        executing, which is today's `add_cycles` plus `bus.tick`.  It stops
+        early when a stop condition fires: the request flag 1FH is evaluated
+        while the time is charged.
+      - `flash_write(addr, data)`: writes the flash array without the
+        CPU-write violation;
+    - `ERROR`, with a payload naming the device and register: a device
+      bounds check, a budget overrun or an internal inconsistency.  Nothing is
+      clamped silently.
   - `step()` runs one instruction.
 - **State.**
   - `peek(addr, n)` / `poke(addr, data)`: raw, no side effects.
@@ -59,6 +71,11 @@ Python handles it and resumes.
   - `device(name).get(field)` / `.set(field, v)`: over a schema each device
     publishes.  A Python proxy, generated from the schema, keeps attribute
     spelling (`dev._result`) working for existing tests.
+  - The schema's field names and types map one-to-one onto the Python
+    attributes that k0board's `tests/machine_state.py` compares, with the same
+    exclusions (`_lazy`, scan caches, `on_change`, clock memos).  So the
+    snapshot hash and `machine_state` can be checked against each other
+    through the transition.
 - **Inject** (now, or scheduled at a cycle):
   - `set_pin(port, bit, level)`;
   - `adc_input(channel, value)`;
@@ -69,15 +86,44 @@ Python handles it and resumes.
   Python.
   - `watch(range, rw, value_mask=, action=EXIT|LOG)` replaces every
     `ram.write`/`bus.write`/`device.write` wrapper in the test harnesses.
+    A WATCH exit reports whether the access has already been applied, since
+    the hp wrappers see writes after they land.
   - `trace_pc(bitmap)` writes coverage into a shared bitmap.
   - `events(kinds)`: typed, cycle-stamped logs.  Kinds: UART TX bytes, port
     edges, interrupt dispatches, ADC conversions, internal resets, and violations
-    with today's exact step and cycle stamps.
+    with today's exact step and cycle stamps.  Events of one cycle come in
+    emission order within the instruction.
 - **Snapshot.**
-  - `snapshot()` / `restore()` / `clone()` replace `deepcopy`.
+  - `snapshot()` / `restore()` / `clone()` replace `deepcopy`.  `clone()` is a
+    memory copy and stays cheap: suites boot once and clone per test, about
+    0.02 s today.
   - The format is versioned, with a canonical, documented field order.  Its hash
     is the machine-state identity used in every gate.
 - **Time.** `seconds(cycle)` / `cycles(seconds)` under the current clock setup.
+
+## Engine rules
+
+- **The device trait:**
+  - `read` / `write` (with side effects), `wait_cycles(reg, write)`,
+    `high_speed`, `sync_on_access`;
+  - `tick(cycles, ctx)` and `next_due()`;
+  - `schema` / `get` / `set`, and `snapshot` / `restore`.
+- **Context for a device** (`ctx`):
+  - `raise_interrupt`, `notify(device)`, `sync_device(device)`, pins, and event
+    emission;
+  - a read of another device's state always syncs that device first.  The
+    accessor does it, so a port cannot forget.
+- **Determinism:**
+  - no `HashMap` or `HashSet` iteration on any path that affects state or
+    event order (use `BTreeMap` or `Vec`);
+  - no host clock, no randomness and no threads inside a run.
+- **Pair stepping:** it reproduces `LinkPair.run_for` exactly.  The machine that
+  is behind on emulated time steps, with the same tie rule, and segments change
+  on fCPU writes.  The gate is the 21,985,660 pair anchor.
+- **Build pinning:** the `kc2` and `boards` crates depend on `k0emu-engine` by an
+  exact git rev, matching the Python pin.  While k0emu's branches are local
+  only, the dependency is a local path, with the same caveat as the Python pin:
+  push before anyone else builds.
 
 ## What the engine models
 
