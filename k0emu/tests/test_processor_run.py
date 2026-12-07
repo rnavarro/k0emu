@@ -31,6 +31,8 @@ _PROGRAM = {
     0x0006: [0x00, 0x02],
     0x0100: [0x7A, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x9B, 0x00, 0x01],
     0x0200: [0x00, 0x8F],
+    # 0300: EI; HALT; NOP; BR !0300h (started by setting pc)
+    0x0300: [0x7A, 0x1E, 0x71, 0x10, 0x00, 0x9B, 0x00, 0x03],
 }
 
 
@@ -62,12 +64,14 @@ def _state(proc, mem):
 
 class RunTests(unittest.TestCase):
 
-    def _both(self, steps, interrupt_after=None):
+    def _both(self, steps, interrupt_after=None, start=None):
         """State after `steps` instructions by step() and by run(), with an
         INTP0 request made after `interrupt_after` instructions."""
         states = []
         for use_run in (False, True):
             proc, mem, intc, dev = _make_processor()
+            if start is not None:
+                proc.pc = start
             done = 0
             for chunk in ([interrupt_after, steps - interrupt_after]
                           if interrupt_after is not None else [steps]):
@@ -89,6 +93,25 @@ class RunTests(unittest.TestCase):
     def test_run_matches_step_through_an_interrupt(self):
         by_step, by_run = self._both(40, interrupt_after=7)
         self.assertEqual(by_run, by_step)
+
+    def test_run_matches_step_through_halt_and_wakeup(self):
+        by_step, by_run = self._both(30, interrupt_after=9, start=0x0300)
+        self.assertEqual(by_run, by_step)
+
+    def test_run_calls_a_step_replaced_on_the_class(self):
+        proc, _, _, _ = _make_processor()
+        original = Processor.step
+        seen = []
+
+        def wrapper(self):
+            seen.append(self.pc)
+            return original(self)
+        Processor.step = wrapper
+        try:
+            proc.run(3)
+        finally:
+            Processor.step = original
+        self.assertEqual(seen, [0x0100, 0x0102, 0x0103])
 
     def test_until_cycle_stops_before_the_first_instruction_at_or_past_it(self):
         for goal in (1, 9, 21, 40):
