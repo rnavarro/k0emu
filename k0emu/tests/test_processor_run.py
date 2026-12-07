@@ -130,6 +130,43 @@ class RunTests(unittest.TestCase):
             states.append(_state(proc, mem))
         self.assertEqual(states[1], states[0])
 
+    def test_register_fast_path_engages_on_plain_memory(self):
+        proc, mem, _, _ = _make_processor()
+        self.assertIsNotNone(proc._plain_range(0xFEE0, 0xFEFF))
+        self.assertIsNotNone(proc._plain_range(0xFF1C, 0xFF1E))
+        seen = []
+        original = Processor.read_psw
+
+        def spy(self):
+            seen.append(self._fast_status is not None)
+            return original(self)
+        Processor.read_psw = spy  # run() reads PSW after every instruction
+        try:
+            proc.run(20)
+        finally:
+            Processor.read_psw = original
+        self.assertTrue(seen and all(seen))
+        self.assertIsNone(proc._fast_regs)  # only for the run's duration
+
+    def test_register_fast_path_steps_aside_for_a_replaced_read(self):
+        proc, mem, _, _ = _make_processor()
+        reads = []
+        read = mem.read
+
+        def counting_read(register):
+            reads.append(register)
+            return read(register)
+        mem.read = counting_read
+        self.assertIsNone(proc._plain_range(0xFEE0, 0xFEFF))
+        proc.run(20)
+        self.assertTrue(any(0xFEE0 <= r <= 0xFEFF or r == 0xFF1E
+                            for r in reads))
+
+    def test_register_fast_path_needs_writable_memory(self):
+        proc, mem, _, _ = _make_processor()
+        mem._writable = False
+        self.assertIsNone(proc._plain_range(0xFEE0, 0xFEFF))
+
     def test_run_matches_step(self):
         by_step, by_run = self._both(40)
         self.assertEqual(by_run, by_step)
