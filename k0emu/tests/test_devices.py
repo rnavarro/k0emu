@@ -464,6 +464,38 @@ class InterruptControllerDeviceTests(unittest.TestCase):
         intc.write(InterruptControllerDevice.IF0L, intc.read(InterruptControllerDevice.IF0L) | 0x02)
         self.assertEqual(bus.read(0xFFE0), 0x02)
 
+    # lazy ticking support
+
+    def test_on_change_is_called_whenever_the_registers_change(self):
+        intc, dev = _make_intc_on_bus()
+        calls = []
+        intc.on_change = lambda: calls.append(1)
+        intc.write(InterruptControllerDevice.MK0L, 0xFD)
+        intc.interrupt(dev, _DummyDevice.INT_0)
+        intc.acknowledge_interrupt(InterruptControllerDevice.INTP0)
+        intc.reset()
+        self.assertEqual(len(calls), 4)
+
+    def test_lazy_next_due(self):
+        intc, dev = _make_intc_on_bus()
+        bus = intc.bus
+        self.assertEqual(intc.lazy_next_due(), 0)  # reset: not scanned yet
+        intc.tick(1)
+        self.assertIsNone(intc.lazy_next_due())    # scanned, nothing pending
+        intc.write(InterruptControllerDevice.MK0L, 0xFD)
+        intc.interrupt(dev, _DummyDevice.INT_0)
+        self.assertEqual(intc.lazy_next_due(), 0)
+        intc.tick(1)
+        self.assertIsNotNone(bus.pending_interrupt)
+        self.assertIsNone(intc.lazy_next_due())    # posted, not yet taken
+        bus.pending_interrupt = None               # without acknowledging
+        self.assertEqual(intc.lazy_next_due(), 0)  # a tick would re-post
+
+    def test_is_source(self):
+        intc, dev = _make_intc_on_bus()
+        self.assertTrue(intc.is_source(dev))
+        self.assertFalse(intc.is_source(_DummyDevice()))
+
     # bounds
 
     def test_read_out_of_bounds_raises(self):
