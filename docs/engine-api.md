@@ -1,0 +1,135 @@
+# Engine API
+
+Status: agreed design, December 2026.  Operator decision: the whole simulated
+machine runs in one Rust engine, and Python is the test bench.  The Python
+emulator (k0emu `Processor`/`Bus` and k0board's device models) is frozen as the
+differential reference.
+
+## Layers and crates
+
+Dependencies point one way, from mechanism to family to board, as in k0board's
+Python layers.  k0board's `test_layering.py` checks the Cargo manifests too.
+
+| Crate | Repo | Holds |
+|---|---|---|
+| `k0emu-engine` | k0emu | CPU (78K/0 instruction set); scheduler (lazy, due-only, with the notify contract); interrupt controller; device trait and schema; memory map; snapshot format; the C ABI |
+| `kc2` | k0board | KC2 family peripherals and clock decode, each citing the manual |
+| `boards` | k0board | MGH077 and MWH089 wiring, RS-485 transceiver, pair link |
+
+The library Python loads is built where all three meet (k0board).  k0emu also
+builds an engine-only library for its own tests.
+
+Devices are Rust trait objects inside the engine, so there is no C between crates.
+The C ABI exists only at the Python boundary, called through cffi in ABI mode.
+No panic crosses it: every export catches panics and returns an error code.
+
+## The boundary rule
+
+Every call returns to Python.  The engine never calls into Python while it runs.
+Anything Python must see or do inside a run is an exit, a watch or an event.
+Python handles it and resumes.
+
+## Calls
+
+- **Build.**
+  - `Engine.build(spec, images)` builds a board from **data**: part, memory map,
+    peripherals and their options, pin wiring, and peers with their parameters.
+  - Image preparation stays Python and runs on the bytes before build: block-0
+    synthesis, image checks, fingerprints.
+  - Today's spec builders become generators of the data.
+- **Run.** `run(limit, until_cycle=, until_time=, stop=StopSet)` returns an `Exit`.
+  - `limit` is a required instruction bound.  Every run is bounded, as with
+    `Machine` today.
+  - `Exit` carries `reason`, `pc`, `cycle`, `steps` and a payload.
+  - Reasons:
+    - `LIMIT`, `STOP_PC`;
+    - `PREDICATE`: a boot condition, i.e. a stop pc plus a register predicate such
+      as MWH089 checking IE at 1010H;
+    - `WATCH`, `EVENT`, `RESET`;
+    - `HIDDEN_ROM`: a flash self-programming call.  Python services it, with
+      Table 25-13 timing and the watchdog running through it, until the library
+      is ported;
+    - `ERROR`.
+  - `step()` runs one instruction.
+- **State.**
+  - `peek(addr, n)` / `poke(addr, data)`: raw, no side effects.
+  - `bus_read(addr)` / `bus_write(addr, v)`: as the CPU would, with the device
+    side effects.
+  - Registers, PC, PSW and SP.
+  - `device(name).get(field)` / `.set(field, v)`: over a schema each device
+    publishes.  A Python proxy, generated from the schema, keeps attribute
+    spelling (`dev._result`) working for existing tests.
+- **Inject** (now, or scheduled at a cycle):
+  - `set_pin(port, bit, level)`;
+  - `adc_input(channel, value)`;
+  - `uart_rx(unit, bytes, pacing)`;
+  - `raise_interrupt(source)`;
+  - `link(a.pin, b.pin, delay)` for pairs.  The pair is stepped in Rust.
+- **Observe.**  These are registered before a run, run in Rust, and are drained by
+  Python.
+  - `watch(range, rw, value_mask=, action=EXIT|LOG)` replaces every
+    `ram.write`/`bus.write`/`device.write` wrapper in the test harnesses.
+  - `trace_pc(bitmap)` writes coverage into a shared bitmap.
+  - `events(kinds)`: typed, cycle-stamped logs.  Kinds: UART TX bytes, port
+    edges, interrupt dispatches, ADC conversions, internal resets, and violations
+    with today's exact step and cycle stamps.
+- **Snapshot.**
+  - `snapshot()` / `restore()` / `clone()` replace `deepcopy`.
+  - The format is versioned, with a canonical, documented field order.  Its hash
+    is the machine-state identity used in every gate.
+- **Time.** `seconds(cycle)` / `cycles(seconds)` under the current clock setup.
+
+## What the engine models
+
+- **Pins:** driven masks, pull-ups, floating values and `floating_reads`
+  counters, and INTP edge detection, exactly as k0board's pin model.
+- **Resets:** `request_reset` and internal resets (RAM kept, driven pins kept)
+  are `RESET` exits or events.
+- **Not ported:** the idle fast-forward (#35).  The native speed makes it moot,
+  and it may be re-specified as an engine feature later.
+
+## Peers
+
+| Where | Peers |
+|---|---|
+| Rust | RS-485 transceiver and pair link: tight per-byte and per-edge couplings |
+| Python first, ported only if a profile says so | MWH089 water stand-in, inverter stand-in, MGH077's mwh089 peer stub: rare events (100 bps bits, UART frames), handled by scheduled injection plus EXIT watches |
+
+Their ASSUMPTIONS lists stay Python data.
+
+## The reference and the gates
+
+- **Freeze point:** the Python models are frozen at the main commit that carries
+  the due-only contract work.  In-flight model changes land before the freeze, or
+  go straight into Rust afterwards.
+- **Port gate.** Every Rust device needs:
+  - a differential test against its frozen Python model: random register writes,
+    ticks across due points, and state plus `next_due` compared after every step;
+  - board-level snapshot-hash identity on both boards (boot plus 20M cycles) and
+    the pair anchor.
+- **After the freeze:** a model fix goes into Rust, with its manual citation and a
+  conformance test in the engine suite.  The affected differential test is
+  re-baselined or retired in the same change, with the reason given.
+- **The reference engine:** today's Python `Machine` behind the same API.  It
+  stays runnable for bisecting a disputed behaviour, but not in daily runs.
+
+## Order
+
+1. This document.
+2. Engine skeleton, the snapshot format, and the Python reference engine behind
+   the same API.
+3. Scheduler (due-only plus the notify contract) and interrupt controller in Rust.
+4. Peripherals into `kc2`, ranked by measured Python time: timers, clock and
+   converters, watchdog, ADC, then UART, flash and hidden ROM.  The last three come
+   last because their models are still moving.
+5. The hp harness moved to watches and events, family by family, with
+   hvac-control-0b.
+6. Rust becomes the default.  The Python engine is reference-only.
+
+## Today's native core
+
+`k0emu-native/` is the first piece: the CPU, plus a Python-side bus and devices.
+It shows the boundary works: cffi calls cost about 15 ns, the engine is
+byte-identical to the Python core, and it runs +83% (MGH077) and +38% (MWH089)
+in instr/s.  It becomes `k0emu-engine` as steps 2 and 3 move the scheduler and
+devices across.
