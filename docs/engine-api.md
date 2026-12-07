@@ -85,8 +85,22 @@ Python handles it and resumes.
   counters, and INTP edge detection, exactly as k0board's pin model.
 - **Resets:** `request_reset` and internal resets (RAM kept, driven pins kept)
   are `RESET` exits or events.
-- **Not ported:** the idle fast-forward (#35).  The native speed makes it moot,
-  and it may be re-specified as an engine feature later.
+- **Idle fast-forward:** re-specified as an engine feature, not ported as is.
+  - k0board's IdleSkipper (#35) now runs per test in six hp families:
+    guard_watchdog, alarm_latch, fault_ntc, sensor_fault_matrix, defrost and
+    derate.  It gives them 2-2.5x with outcomes proven identical (hvac L6).
+  - The native CPU alone gives about 1.4-1.8x in instr/s, so dropping skipping
+    would lose on those files.
+  - The engine gets idle-loop skipping in Rust.  The skipper's per-loop probe
+    and state compare, too costly in Python (k0emu perf/loop-skip measured
+    -7% to -22%), are cheap in Rust.
+  - It keeps the IdleSkipper's observable rules: what the firmware sees and
+    every cycle count are unchanged.  It counts skipped instructions in
+    `steps`, so step counts stay exact as well.
+  - **Gate:** outcomes identical on those six families.  Their wall time on the
+    engine must beat the Python reference with IdleSkipper, measured on k0work6.
+  - **Until then:** those six families stay on the Python reference engine with
+    IdleSkipper.
 
 ## Peers
 
@@ -113,6 +127,12 @@ Their ASSUMPTIONS lists stay Python data.
 - **The reference engine:** today's Python `Machine` behind the same API.  It
   stays runnable for bisecting a disputed behaviour, but not in daily runs.
 
+## Test-bench review
+
+hvac-control-0b is reviewing this API against every hook the hp harnesses use,
+marking each one covered, PARTIAL or MISSING.  That review is folded in before
+the API freezes.
+
 ## Order
 
 1. This document.
@@ -123,7 +143,8 @@ Their ASSUMPTIONS lists stay Python data.
    converters, watchdog, ADC, then UART, flash and hidden ROM.  The last three come
    last because their models are still moving.
 5. The hp harness moved to watches and events, family by family, with
-   hvac-control-0b.
+   hvac-control-0b.  Engine idle skipping comes with the families that use
+   IdleSkipper today.
 6. Rust becomes the default.  The Python engine is reference-only.
 
 ## Today's native core
