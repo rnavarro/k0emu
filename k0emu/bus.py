@@ -19,7 +19,6 @@ class Bus:
         # Lazy ticking: see tick().
         self._lazy_ticks = True
         self._sync_at = [False] * self.ADDRESS_SPACE_SIZE
-        self._schedule = []  # (device, eager) for every device, in order
         self._eager = []     # devices ticked on every call to tick()
         self._lazy = []      # devices whose cycles are held back
         self._timed = []     # lazy devices that define next_due()
@@ -62,12 +61,7 @@ class Bus:
             raise ValueError("%s: ranges cover %d bytes but device size is %d" %
                              (device.name, register, device.size))
 
-        # Devices need not derive from BaseDevice; one without these
-        # attributes is ticked on every instruction, as before.
-        sync = getattr(device, "sync_on_access", None)
-        if sync is None:
-            sync = getattr(device, "next_due", None) is not None
-        if sync:
+        if self._syncs_on_access(device):
             for start, end in address_ranges:
                 for address in range(start, end + 1):
                     self._sync_at[address] = True
@@ -111,12 +105,13 @@ class Bus:
     def tick(self, cycles):
         """Inform all devices that cycles have elapsed.
 
-        Devices that are due, or that tick on every instruction, are ticked
-        now.  The others (see BaseDevice.next_due) are owed the cycles until
-        the first of them is due, and then every device is ticked in
-        registration order, the owed ones with everything they are owed, so
-        the instruction that makes a device due sees the same ticks in the
-        same order as if all of them had been ticked every time."""
+        Devices that tick on every instruction are ticked now.  The others
+        (see BaseDevice.next_due) are owed the cycles until the first of
+        them is due.  On that instruction the owed devices are first ticked
+        with the cycles of the earlier instructions, and then every device
+        is ticked with this instruction's cycles in registration order, so
+        every device sees the same state at each tick as if all of them had
+        been ticked every time."""
         owed = self._owed + cycles
         if owed < self._due:
             self._owed = owed
@@ -124,16 +119,25 @@ class Bus:
                 device.tick(cycles)
             return
 
+        prior = self._owed
         self._owed = 0
-        for device, eager in self._schedule:
-            device.tick(cycles if eager else owed)
+        if prior:
+            for device in self._lazy:
+                device.tick(prior)
+        for device in self._all_devices:
+            device.tick(cycles)
         self.reschedule()
 
     def sync(self):
         """Tick the lazily ticked devices with the cycles they are owed, so
-        that their state is current.  Anything that reads or changes a
-        device's state other than through the bus must call this first, and
-        reschedule() after a change."""
+        that their state is current.
+
+        The bus does this itself around CPU accesses to sync_on_access
+        registers and in reset().  Anything else that reads or changes a
+        device's state without going through the bus must call sync() first
+        and reschedule() after a change: host-side pin and input callbacks,
+        direct calls to a device's reset(), code or tests that read device
+        attributes directly, and devices that call each other."""
         owed = self._owed
         if owed:
             self._owed = 0
@@ -150,6 +154,27 @@ class Bus:
                 due = device_due
         self._due = due
 
+    @property
+    def owed_cycles(self):
+        """Cycles that have elapsed but that the lazily ticked devices have
+        not been ticked with yet.  A device that only counts time can keep
+        its own count lazily by adding this when it is read.  0 while no
+        device is ticked lazily."""
+        if self._lazy:
+            return self._owed
+        return 0
+
+    def set_sync_on_access(self, device, enabled):
+        """Set a mounted device's sync_on_access (see BaseDevice) after
+        add_device(), for a device that later parts come to depend on."""
+        self.sync()
+        device.sync_on_access = enabled
+        sync = self._syncs_on_access(device)
+        for address in range(self.ADDRESS_SPACE_SIZE):
+            if self._devices_by_address[address] is device:
+                self._sync_at[address] = sync
+        self.reschedule()
+
     def set_lazy_ticks(self, enabled):
         """Turn lazy ticking on (the default) or off.  With it off, every
         device is ticked on every instruction."""
@@ -157,8 +182,17 @@ class Bus:
         self._lazy_ticks = enabled
         self._build_schedule()
 
+    @staticmethod
+    def _syncs_on_access(device):
+        # Devices need not derive from BaseDevice; one without these
+        # attributes is ticked on every instruction, as before.
+        sync = getattr(device, "sync_on_access", None)
+        if sync is None:
+            sync = getattr(device, "next_due", None) is not None
+        return bool(sync)
+
     def _build_schedule(self):
-        schedule = []
+        schedule = []  # (device, eager) for every device, in order
         for device in self._all_devices:
             timed = getattr(device, "next_due", None) is not None
             eager = not self._lazy_ticks or (
@@ -166,7 +200,6 @@ class Bus:
             if isinstance(device, BaseDevice):
                 device._lazy = not eager
             schedule.append((device, eager))
-        self._schedule = schedule
         self._eager = [d for d, eager in schedule if eager]
         self._lazy = [d for d, eager in schedule if not eager]
         self._timed = [d for d in self._lazy
