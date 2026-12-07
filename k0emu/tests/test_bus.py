@@ -1,6 +1,6 @@
 import unittest
 from k0emu.bus import Bus
-from k0emu.devices import MemoryDevice
+from k0emu.devices import BaseDevice, MemoryDevice
 
 
 class _WaitingDevice(MemoryDevice):
@@ -19,6 +19,62 @@ class _FakeProcessor:
 
     def reset(self):
         self.reset_count += 1
+
+
+class _Countdown(BaseDevice):
+    """Raises an event (logged with the log's running length) every
+    `period` cycles.  Register 0 reads how far it is into the period."""
+
+    def __init__(self, name, period, log, timed=True):
+        super().__init__(name)
+        self.size = 1
+        self.period = period
+        self.log = log
+        self.count = 0
+        self.calls = []
+        if timed:
+            self.next_due = self._next_due
+
+    def _next_due(self):
+        return self.period - self.count
+
+    def read(self, register):
+        return self.count
+
+    def write(self, register, value):
+        self.period = value
+
+    def tick(self, cycles):
+        self.calls.append(cycles)
+        self.count += cycles
+        while self.count >= self.period:
+            self.count -= self.period
+            self.log.append(self.name)
+
+
+class _Recorder(BaseDevice):
+    """Ticks on every instruction and logs each tick."""
+
+    def __init__(self, name, log):
+        super().__init__(name)
+        self.size = 1
+        self.log = log
+
+    def tick(self, cycles):
+        self.log.append(self.name)
+
+
+class _Peeker(BaseDevice):
+    """Ticks on every instruction and logs another device's count."""
+
+    def __init__(self, name, other, seen):
+        super().__init__(name)
+        self.size = 1
+        self.other = other
+        self.seen = seen
+
+    def tick(self, cycles):
+        self.seen.append(self.other.count)
 
 
 class BusTests(unittest.TestCase):
@@ -251,6 +307,151 @@ class BusTests(unittest.TestCase):
         names = [(s, e, d.name) for s, e, d in bus.memory_map()]
         self.assertIn((0x1000, 0x1000, "scattered"), names)
         self.assertIn((0x2000, 0x2001, "scattered"), names)
+
+    # lazy ticking
+
+    def _run_lazy_bus(self, lazy, steps):
+        log = []
+        bus = Bus(_FakeProcessor())
+        bus.add_device(_Recorder("before", log), (0x1000, 0x1000))
+        bus.add_device(_Countdown("a", 7, log), (0x1001, 0x1001))
+        bus.add_device(_Countdown("b", 11, log), (0x1002, 0x1002))
+        bus.add_device(_Recorder("after", log), (0x1003, 0x1003))
+        bus.set_lazy_ticks(lazy)
+        for cycles in steps:
+            bus.tick(cycles)
+            log.append("|")
+        bus.sync()
+        return bus, log
+
+    def test_lazy_ticks_raise_events_in_the_same_tick_and_order(self):
+        steps = [1, 2, 3, 4, 5, 6] * 5
+        _, eager_log = self._run_lazy_bus(False, steps)
+        _, lazy_log = self._run_lazy_bus(True, steps)
+        self.assertEqual(lazy_log, eager_log)
+
+    def test_lazy_device_is_ticked_with_owed_cycles_when_due(self):
+        bus, _ = self._run_lazy_bus(True, [2, 2, 2, 2])
+        a = bus.device("a")
+        # due at 7, reached on the 4th tick: the 6 cycles before it, then
+        # that tick's own 2 in registration order
+        self.assertEqual(a.calls, [6, 2])
+        self.assertEqual(bus.device("b").calls, [6, 2])
+
+    def test_devices_ticked_before_a_due_device_see_owed_cycles(self):
+        def run(lazy):
+            log = []
+            seen = []
+            bus = Bus(_FakeProcessor())
+            counter = _Countdown("c", 100, log)
+            bus.add_device(_Peeker("p", counter, seen), (0x1000, 0x1000))
+            bus.add_device(counter, (0x1001, 0x1001))
+            bus.add_device(_Countdown("due", 7, log), (0x1002, 0x1002))
+            bus.set_lazy_ticks(lazy)
+            for cycles in [2, 2, 2, 2, 2]:
+                bus.tick(cycles)
+            return seen
+        # "due" is due on the 4th tick.  Ticked every time, the counter has
+        # seen 3 ticks of 2 when the peeker (registered before it) looks.
+        # Between due points a direct look at a lazy device is stale; that
+        # is what Bus.sync() is for.
+        self.assertEqual(run(False)[3], 6)
+        self.assertEqual(run(True)[3], 6)
+
+    def test_owed_cycles(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        bus.add_device(_Countdown("x", 10, log), (0x1000, 0x1000))
+        bus.tick(3)
+        bus.tick(4)
+        self.assertEqual(bus.owed_cycles, 7)
+        bus.tick(3)  # due
+        self.assertEqual(bus.owed_cycles, 0)
+        bus.set_lazy_ticks(False)
+        bus.tick(3)
+        self.assertEqual(bus.owed_cycles, 0)
+
+    def test_set_sync_on_access_after_add_device(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        mem = MemoryDevice("ram", size=1)
+        bus.add_device(mem, (0x2000, 0x2000))
+        dev = _Countdown("x", 100, log)
+        bus.add_device(dev, (0x1000, 0x1000))
+        bus.set_sync_on_access(mem, True)
+        bus.tick(3)
+        bus.read(0x2000)
+        self.assertEqual(dev.calls, [3])
+        bus.set_sync_on_access(mem, False)
+        bus.tick(2)
+        bus.read(0x2000)
+        self.assertEqual(dev.calls, [3])
+
+    def test_device_that_ticks_without_next_due_is_ticked_every_time(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        dev = _Countdown("x", 5, log, timed=False)
+        bus.add_device(dev, (0x1000, 0x1000))
+        bus.tick(1)
+        bus.tick(1)
+        self.assertEqual(dev.calls, [1, 1])
+
+    def test_read_of_lazy_device_sees_current_state(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        dev = _Countdown("x", 100, log)
+        bus.add_device(dev, (0x1000, 0x1000))
+        bus.tick(3)
+        bus.tick(4)
+        self.assertEqual(bus.read(0x1000), 7)
+
+    def test_write_to_lazy_device_reschedules(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        dev = _Countdown("x", 100, log)
+        bus.add_device(dev, (0x1000, 0x1000))
+        bus.tick(3)
+        bus.write(0x1000, 5)  # now due 2 cycles after the 3 it has seen
+        bus.tick(1)
+        self.assertEqual(log, [])
+        bus.tick(1)
+        self.assertEqual(log, ["x"])
+
+    def test_counting_device_ticks_include_owed_cycles(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        mem = MemoryDevice("ram", size=1)
+        bus.add_device(mem, (0x2000, 0x2000))
+        bus.add_device(_Countdown("x", 100, log), (0x1000, 0x1000))
+        bus.tick(3)
+        bus.tick(4)
+        self.assertEqual(mem.ticks, 7)
+        mem.ticks = 1
+        bus.tick(2)
+        self.assertEqual(mem.ticks, 3)
+        bus.sync()
+        self.assertEqual(mem.ticks, 3)
+
+    def test_memory_access_does_not_sync(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        mem = MemoryDevice("ram", size=1)
+        bus.add_device(mem, (0x2000, 0x2000))
+        dev = _Countdown("x", 100, log)
+        bus.add_device(dev, (0x1000, 0x1000))
+        bus.tick(3)
+        bus.write(0x2000, 1)
+        bus.read(0x2000)
+        self.assertEqual(dev.calls, [])
+
+    def test_reset_syncs_lazy_devices_first(self):
+        log = []
+        bus = Bus(_FakeProcessor())
+        dev = _Countdown("x", 100, log)
+        bus.add_device(dev, (0x1000, 0x1000))
+        bus.tick(3)
+        bus.reset()
+        self.assertEqual(dev.calls, [3])
 
     def test_memory_map_returns_device_objects(self):
         proc = _FakeProcessor()
