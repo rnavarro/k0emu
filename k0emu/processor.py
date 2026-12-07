@@ -1,4 +1,5 @@
 import itertools
+import os
 from k0emu.bus import Bus
 from k0emu.devices import MemoryDevice
 
@@ -20,6 +21,11 @@ class Processor:
         self._halt_rewind_pending = False
         self.run_state = RunState.RUNNING
         self.pc = 0
+        # Native core (k0emu.native), opt-in: K0EMU_NATIVE names the library.
+        self.native = None
+        if os.environ.get("K0EMU_NATIVE"):
+            from k0emu import native
+            native.enable(self)
 
     @property
     def total_cycles(self):
@@ -161,6 +167,10 @@ class Processor:
             return self._run_stepping(max_steps, until_cycle, stop_pcs)
         self._enable_fast_memory()
         try:
+            native = self.native
+            if native is not None and native.usable(self):
+                return native.run(self, max_steps, until_cycle, stop_pcs,
+                                  _STEP)
             return self._run_inline(max_steps, until_cycle, stop_pcs)
         finally:
             self._fast_regs = None
