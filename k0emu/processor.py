@@ -1,5 +1,6 @@
 import itertools
 from k0emu.bus import Bus
+from k0emu.devices import MemoryDevice
 
 class Processor:
     RESET_VECTOR_ADDRESS = 0x0000
@@ -146,7 +147,61 @@ class Processor:
         sees every instruction."""
         if "step" in self.__dict__ or type(self).step is not _STEP:
             return self._run_stepping(max_steps, until_cycle, stop_pcs)
+        self._enable_fast_memory()
+        try:
+            return self._run_inline(max_steps, until_cycle, stop_pcs)
+        finally:
+            self._fast_regs = None
+            self._fast_status = None
 
+    # Register-file fast path, set up by run() for its duration (see
+    # _enable_fast_memory): the bytearrays behind the registers (FEE0-FEFF)
+    # and behind SP and PSW (FF1C-FF1E), with the index of FEE0 and FF1C.
+    _fast_regs = None
+    _fast_regs_base = 0
+    _fast_status = None
+    _fast_status_base = 0
+
+    def _enable_fast_memory(self):
+        """Let the register, SP and PSW helpers use the memory behind them
+        directly, when that is exactly what a bus access would do: each
+        range is one writable MemoryDevice, mapped to consecutive
+        registers, with nothing replaced on it, on the bus or on this
+        processor's memory helpers, and not synced by a lazy bus."""
+        regs = self._plain_range(0xFEE0, 0xFEFF)
+        status = self._plain_range(0xFF1C, 0xFF1E)
+        if regs is None or status is None:
+            return
+        if (type(self).read_memory is not _READ_MEMORY
+                or type(self).write_memory is not _WRITE_MEMORY
+                or "read_memory" in vars(self)
+                or "write_memory" in vars(self)):
+            return
+        self._fast_regs, self._fast_regs_base = regs
+        self._fast_status, self._fast_status_base = status
+
+    def _plain_range(self, first, last):
+        bus = self.bus
+        if (type(bus).read is not _BUS_READ
+                or type(bus).write is not _BUS_WRITE
+                or "read" in vars(bus) or "write" in vars(bus)):
+            return None
+        devices = bus._devices_by_address
+        registers = bus._device_registers_by_address
+        sync_at = getattr(bus, "_sync_at", None)
+        device = devices[first]
+        if (type(device) is not MemoryDevice or not device._writable
+                or "read" in vars(device) or "write" in vars(device)):
+            return None
+        base = registers[first]
+        for address in range(first, last + 1):
+            if (devices[address] is not device
+                    or registers[address] != base + address - first
+                    or (sync_at is not None and sync_at[address])):
+                return None
+        return device._data, base
+
+    def _run_inline(self, max_steps, until_cycle, stop_pcs):
         # The body of step(), inlined.  Keep the two the same; the tests
         # compare them.
         self._stop = False
@@ -2911,12 +2966,26 @@ class Processor:
     # Registers
 
     def read_gp_reg(self, regnum):
+        regs = self._fast_regs
+        if regs is not None:
+            return regs[self._fast_reg_index(regnum)]
         address = self.address_of_gp_reg(regnum)
         return self.read_memory(address)
 
     def write_gp_reg(self, regnum, data):
+        regs = self._fast_regs
+        if regs is not None:
+            regs[self._fast_reg_index(regnum)] = data
+            return
         address = self.address_of_gp_reg(regnum)
         self.write_memory(address, data)
+
+    def _fast_reg_index(self, regnum):
+        """Index into _fast_regs of register `regnum` of the current bank:
+        address_of_gp_reg() without going through the bus."""
+        psw = self._fast_status[self._fast_status_base + 2]
+        bank = ((psw & Flags.RBS0) >> 3) + ((psw & Flags.RBS1) >> 4)
+        return self._fast_regs_base + 0x18 - bank * 8 + regnum
 
     def address_of_gp_reg(self, regnum):
         """Return the address in RAM of a general purpose register:
@@ -2927,12 +2996,22 @@ class Processor:
     # Register Pairs
 
     def read_gp_regpair(self, regpairnum):
+        regs = self._fast_regs
+        if regs is not None:
+            index = self._fast_reg_index(regpairnum << 1)
+            return _word(regs[index], regs[index + 1])
         address = self.address_of_gp_regpair(regpairnum)
         low = self.read_memory(address)
         high = self.read_memory(address+1)
         return _word(low, high)
 
     def write_gp_regpair(self, regpairnum, value):
+        regs = self._fast_regs
+        if regs is not None:
+            index = self._fast_reg_index(regpairnum << 1)
+            regs[index] = value & 0xFF
+            regs[index + 1] = value >> 8
+            return
         address = self.address_of_gp_regpair(regpairnum)
         low = value & 0xFF
         high = value >> 8
@@ -2964,11 +3043,21 @@ class Processor:
 
     def read_sp(self):
         """Read the Stack Pointer"""
+        status = self._fast_status
+        if status is not None:
+            base = self._fast_status_base
+            return _word(status[base], status[base + 1])
         low = self.read_memory(self.SP_ADDRESS)
         high = self.read_memory(self.SP_ADDRESS+1)
         return _word(low, high)
 
     def write_sp(self, value):
+        status = self._fast_status
+        if status is not None:
+            base = self._fast_status_base
+            status[base] = value & 0xFF
+            status[base + 1] = value >> 8
+            return
         low = value & 0xFF
         self.write_memory(self.SP_ADDRESS, low)
         high = value >> 8
@@ -2978,10 +3067,17 @@ class Processor:
 
     def read_psw(self):
         """Read the Processor Status Word"""
+        status = self._fast_status
+        if status is not None:
+            return status[self._fast_status_base + 2] & 0b11111011
         return self.read_memory(self.PSW_ADDRESS) & 0b11111011 # psw bit 2 always stuck off
 
     def write_psw(self, value):
         """Write the Processor Status Word"""
+        status = self._fast_status
+        if status is not None:
+            status[self._fast_status_base + 2] = value & 0b11111011
+            return
         self.write_memory(self.PSW_ADDRESS, value & 0b11111011) # psw bit 2 always stuck off
 
     def _update_psw_z(self, value):
@@ -3071,6 +3167,10 @@ class RegisterPairs:
     HL = 3
 
 _STEP = Processor.step
+_READ_MEMORY = Processor.read_memory
+_WRITE_MEMORY = Processor.write_memory
+_BUS_READ = Bus.read
+_BUS_WRITE = Bus.write
 _BUS_TICK = Bus.tick
 
 
