@@ -20,7 +20,9 @@ class Bus:
         self._lazy_ticks = True
         self._sync_at = [False] * self.ADDRESS_SPACE_SIZE
         self._eager = []     # devices ticked on every call to tick()
-        self._lazy = []      # devices whose cycles are held back
+        self._lazy = []      # devices whose cycles are held back, of which
+        self._called = []    #   those whose own tick() is called, and
+        self._counted = []   #   those that keep BaseDevice.tick (only count)
         self._timed = []     # lazy devices that define next_due()
         self._owed = 0       # cycles the lazy devices have not seen yet
         self._due = _NEVER   # owed count at which a lazy device is due
@@ -120,10 +122,8 @@ class Bus:
             return
 
         prior = self._owed
-        self._owed = 0
         if prior:
-            for device in self._lazy:
-                device.tick(prior)
+            self._flush(prior)
         for device in self._all_devices:
             device.tick(cycles)
         self.reschedule()
@@ -140,10 +140,27 @@ class Bus:
         attributes directly, and devices that call each other."""
         owed = self._owed
         if owed:
-            self._owed = 0
-            for device in self._lazy:
-                device.tick(owed)
+            self._flush(owed)
             self.reschedule()
+
+    def _flush(self, owed):
+        """Tick the lazily ticked devices with `owed` cycles.  A device that
+        keeps BaseDevice.tick only counts, so its count is added directly."""
+        self._owed = 0
+        for device in self._called:
+            device.tick(owed)
+        for device in self._counted:
+            device._ticks += owed
+
+    def _sync_for_access(self):
+        """sync() before a CPU access, which reschedules after it: flush the
+        owed cycles without re-reading next_due() twice.  The due point is
+        left at 0 so that the next tick() re-reads it if nothing else
+        does."""
+        owed = self._owed
+        if owed:
+            self._flush(owed)
+            self._due = 0
 
     def reschedule(self):
         """Re-read every lazily ticked device's next_due()."""
@@ -202,6 +219,11 @@ class Bus:
             schedule.append((device, eager))
         self._eager = [d for d, eager in schedule if eager]
         self._lazy = [d for d, eager in schedule if not eager]
+        self._counted = [d for d in self._lazy
+                         if getattr(d, "next_due", None) is None
+                         and type(d).tick is BaseDevice.tick
+                         and "tick" not in vars(d)]
+        self._called = [d for d in self._lazy if d not in self._counted]
         self._timed = [d for d in self._lazy
                        if getattr(d, "next_due", None) is not None]
         self.reschedule()
@@ -215,7 +237,7 @@ class Bus:
         device = self._devices_by_address[address]
         register = self._device_registers_by_address[address]
         if self._sync_at[address]:
-            self.sync()
+            self._sync_for_access()
             value = device.read(register)
             self.reschedule()
             return value
@@ -225,7 +247,7 @@ class Bus:
         device = self._devices_by_address[address]
         register = self._device_registers_by_address[address]
         if self._sync_at[address]:
-            self.sync()
+            self._sync_for_access()
             device.write(register, value)
             self.reschedule()
             return
