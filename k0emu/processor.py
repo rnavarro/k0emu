@@ -116,15 +116,26 @@ class Processor:
         """Execute up to max_steps instructions, each one exactly as a call
         to step() would, and return the number executed.
 
-        The run stops early:
+        The run is the same as this loop, and stops at the same instruction:
 
-        - before an instruction, once total_cycles >= until_cycle;
-        - after an instruction (its interrupt dispatch included) that leaves
-          pc in stop_pcs (anything supporting ``in``);
-        - after an instruction during which stop() was called.
+            for done in range(max_steps):
+                if until_cycle is not None and total_cycles >= until_cycle:
+                    break                 # read live, before every instruction
+                step()
+                if stop() was called during that step():
+                    break
+                if stop_pcs is not None and pc in stop_pcs:
+                    break                 # pc as step() left it, after any
+                                          # interrupt dispatch
 
-        If step() raises, the exception propagates and steps_run holds the
-        number of instructions completed before the one that raised.
+        total_cycles is read before every instruction, so cycles added by
+        add_cycles() during the run count.  stop() requests made before the
+        run starts are discarded: the flag is cleared when run() starts.
+
+        If step() raises, the exception propagates, steps_run holds the
+        number of instructions completed before the one that raised, and a
+        stop() made during that instruction does not carry over (the next
+        run() clears it); the caller acts on its own record of why it asked.
 
         step() is looked up for every instruction, so a step() replaced on
         the class or on the instance (a tracer, a coverage wrapper) still
