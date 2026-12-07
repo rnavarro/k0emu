@@ -889,6 +889,8 @@ class InterruptControllerDevice(BaseDevice):
         # PR registers reset to 0xFF (all low priority)
         for i in range(8, 12):
             self._regs[i] = 0xFF
+        # (registers, source table, result) of the last scan in tick()
+        self._evaluated = None
 
     def read(self, register):
         self._check_bounds(register)
@@ -902,6 +904,15 @@ class InterruptControllerDevice(BaseDevice):
         """Evaluate pending interrupts and post result to the bus.
         Only updates if no interrupt is already waiting to be acknowledged."""
         if self.bus.pending_interrupt is not None:
+            return
+
+        # The scan depends only on the registers and the source table.
+        # While neither has changed since the last scan, its result stands.
+        regs = self._regs
+        evaluated = self._evaluated
+        if (evaluated is not None and evaluated[0] == regs
+                and evaluated[1] is self._SOURCES):
+            self.bus.pending_interrupt = evaluated[2]
             return
 
         from k0emu.bus import PendingInterrupt
@@ -927,6 +938,7 @@ class InterruptControllerDevice(BaseDevice):
                 best = PendingInterrupt(index, False, vector)
             # First match wins (default priority order)
 
+        self._evaluated = (bytes(regs), self._SOURCES, best)
         self.bus.pending_interrupt = best
 
     def acknowledge_interrupt(self, source_index):
