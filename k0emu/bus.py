@@ -1,4 +1,4 @@
-from k0emu.devices import BaseDevice
+from k0emu.devices import BaseDevice, InterruptControllerDevice
 
 # Owed-cycle count at which no lazily ticked device is due.
 _NEVER = 1 << 62
@@ -25,7 +25,13 @@ class Bus:
         self._counted = []   #   those that keep BaseDevice.tick (only count)
         self._timed = []     # lazy devices that define next_due()
         self._owed = 0       # cycles the lazy devices have not seen yet
-        self._due = _NEVER   # owed count at which a lazy device is due
+        self._due = _NEVER   # owed count at which something is due
+        self._due_devices = _NEVER  # the same, for the lazy devices only
+
+        # Lazy interrupt controller: see set_lazy_interrupts().
+        self._lazy_interrupts = False  # asked for
+        self._lazy_intc = None         # the controller, while it is lazy
+        self._boundary = []  # eager devices and the lazy controller, in order
 
     def __getitem__(self, address):
         return self.read(address)
@@ -121,6 +127,20 @@ class Bus:
                 device.tick(cycles)
             return
 
+        if owed < self._due_devices:
+            # Only the lazy interrupt controller is due.  Every lazy device
+            # is still short of its due point, so ticking the eager devices
+            # and the controller, in order, is the whole instruction.
+            self._owed = owed
+            for device in self._boundary:
+                device.tick(cycles)
+            due = self._due_devices
+            intc_due = self._lazy_intc.lazy_next_due()
+            if intc_due is not None and owed + intc_due < due:
+                due = owed + intc_due
+            self._due = due
+            return
+
         prior = self._owed
         if prior:
             self._flush(prior)
@@ -161,6 +181,7 @@ class Bus:
         if owed:
             self._flush(owed)
             self._due = 0
+            self._due_devices = 0
 
     def reschedule(self):
         """Re-read every lazily ticked device's next_due()."""
@@ -169,7 +190,18 @@ class Bus:
             device_due = device.next_due()
             if device_due is not None and device_due < due:
                 due = device_due
+        self._due_devices = due
+        intc = self._lazy_intc
+        if intc is not None:
+            intc_due = intc.lazy_next_due()
+            if intc_due is not None and self._owed + intc_due < due:
+                due = self._owed + intc_due
         self._due = due
+
+    def _intc_changed(self):
+        # The lazy controller's registers changed: tick it at the end of
+        # this instruction (or the next, between instructions).
+        self._due = 0
 
     @property
     def owed_cycles(self):
@@ -192,6 +224,41 @@ class Bus:
                 self._sync_at[address] = sync
         self.reschedule()
 
+    def set_lazy_interrupts(self, enabled):
+        """Tick the interrupt controller lazily (off by default).  Returns
+        whether it is now lazy (see lazy_interrupts).
+
+        The controller is then ticked only on instructions that changed its
+        registers, or after which a tick would post an interrupt: in the
+        due instruction's pass, in registration order, and never by sync()
+        in the middle of an instruction.  That gives the same interrupts on
+        the same instructions as ticking it every time, provided that:
+
+        - the controller is k0emu's InterruptControllerDevice or a subclass
+          that keeps its tick() (otherwise it stays eager);
+        - no device ticked on every instruction that is connected to one of
+          its sources is registered before it (otherwise it stays eager);
+        - anything that changes the controller's registers other than
+          through its methods (_regs), or assigns bus.pending_interrupt,
+          calls reschedule() after.
+
+        Whether it can be lazy is decided here and whenever a device is
+        added; after connecting a source to it, call this again."""
+        self.sync()
+        self._lazy_interrupts = bool(enabled)
+        self._build_schedule()
+        return self.lazy_interrupts
+
+    @property
+    def lazy_interrupts(self):
+        """True while the interrupt controller is ticked lazily."""
+        return self._lazy_intc is not None
+
+    def set_interrupt_controller(self, intc_device):
+        self.sync()
+        self._intc = intc_device
+        self._build_schedule()
+
     def set_lazy_ticks(self, enabled):
         """Turn lazy ticking on (the default) or off.  With it off, every
         device is ticked on every instruction."""
@@ -208,15 +275,49 @@ class Bus:
             sync = getattr(device, "next_due", None) is not None
         return bool(sync)
 
-    def _build_schedule(self):
-        schedule = []  # (device, eager) for every device, in order
+    def _is_eager(self, device):
+        timed = getattr(device, "next_due", None) is not None
+        return not self._lazy_ticks or (
+            not timed and type(device).tick is not BaseDevice.tick)
+
+    def _lazy_intc_allowed(self):
+        intc = self._intc
+        if not (self._lazy_interrupts and self._lazy_ticks
+                and intc is not None and intc in self._all_devices
+                and isinstance(intc, InterruptControllerDevice)
+                and type(intc).tick is InterruptControllerDevice.tick
+                and getattr(intc, "lazy_next_due", None) is not None
+                and getattr(intc, "next_due", None) is None):
+            return False
         for device in self._all_devices:
-            timed = getattr(device, "next_due", None) is not None
-            eager = not self._lazy_ticks or (
-                not timed and type(device).tick is not BaseDevice.tick)
+            if device is intc:
+                return True
+            if self._is_eager(device) and intc.is_source(device):
+                return False
+        return False
+
+    def _build_schedule(self):
+        old = self._lazy_intc
+        intc = self._intc if self._lazy_intc_allowed() else None
+        if old is not None and old is not intc:
+            old.on_change = None
+        self._lazy_intc = intc
+        if intc is not None:
+            intc.on_change = self._intc_changed
+
+        schedule = []  # (device, eager) for every lazy or eager device
+        boundary = []
+        for device in self._all_devices:
+            if device is intc:
+                boundary.append(device)
+                continue
+            eager = self._is_eager(device)
             if isinstance(device, BaseDevice):
                 device._lazy = not eager
             schedule.append((device, eager))
+            if eager:
+                boundary.append(device)
+        self._boundary = boundary
         self._eager = [d for d, eager in schedule if eager]
         self._lazy = [d for d, eager in schedule if not eager]
         self._counted = [d for d in self._lazy
@@ -254,9 +355,6 @@ class Bus:
         device.write(register, value)
 
     # interrupts
-
-    def set_interrupt_controller(self, intc_device):
-        self._intc = intc_device
 
     def interrupt(self, device, device_int):
         """Request an interrupt.  Called by peripheral devices."""
