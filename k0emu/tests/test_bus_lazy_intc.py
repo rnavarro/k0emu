@@ -97,7 +97,7 @@ _PROGRAM = {
 }
 
 
-def _machine(order, lazy, intc_synced=False):
+def _machine(order, lazy, intc_synced=False, due_only=False):
     """`order`: device names in registration order, from "intc", "a" (lazy
     timer on INTP0), "b" (lazy timer on INTP1) and "e" (eager timer on
     INTP2)."""
@@ -128,11 +128,13 @@ def _machine(order, lazy, intc_synced=False):
     proc.write_sp(0xFE00)
     intc.write(InterruptControllerDevice.MK0L, 0xF1)  # INTP0-2 unmasked
     engaged = bus.set_lazy_interrupts(lazy)
+    if due_only:
+        assert bus.set_due_only(True)
     return proc, intc, engaged
 
 
-def _trace(order, lazy, steps=4000, intc_synced=False):
-    proc, intc, engaged = _machine(order, lazy, intc_synced)
+def _trace(order, lazy, steps=4000, intc_synced=False, due_only=False):
+    proc, intc, engaged = _machine(order, lazy, intc_synced, due_only)
     trace = []
     for _ in range(steps):
         proc.step()
@@ -166,6 +168,15 @@ class LazyInterruptControllerTests(unittest.TestCase):
 
     def test_eager_source_before_the_controller_keeps_it_eager(self):
         self._same(["e", "intc", "a", "b"], engages=False)
+
+    def test_due_only_crossings_give_the_same_run(self):
+        for order in (["a", "intc", "b", "e"], ["intc", "e", "b", "a"]):
+            for synced in (False, True):
+                reference = _trace(order, False, intc_synced=synced)
+                due_only = _trace(order, True, intc_synced=synced,
+                                  due_only=True)
+                self.assertEqual(due_only[0], reference[0])
+                self.assertEqual(due_only[1], reference[1])
 
     def test_off_by_default(self):
         proc = Processor()
