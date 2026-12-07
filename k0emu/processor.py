@@ -36,7 +36,22 @@ class Processor:
         self._inst_cycles = 0
         self.run_state = RunState.RUNNING
 
+    # Coverage hook: a bytearray of 0x10000 (or anything indexable by PC) in
+    # which step() sets pc_trace[pc] = 1 before each instruction, so that a
+    # coverage tool need not replace step().  None: off.
+    pc_trace = None
+
+    # Set by stop(); see run().
+    _stop = False
+
+    # Instructions completed by the last run() when step() raised.
+    steps_run = 0
+
     def step(self):
+        trace = self.pc_trace
+        if trace is not None:
+            trace[self.pc] = 1
+
         # running while executing any instruction
         self.run_state = RunState.RUNNING
 
@@ -96,6 +111,48 @@ class Processor:
         self.write_psw(psw)
         self._push_word(self.pc)
         self.pc = self.read_memory_word(pending.vector_address)
+
+    def run(self, max_steps, until_cycle=None, stop_pcs=None):
+        """Execute up to max_steps instructions, each one exactly as a call
+        to step() would, and return the number executed.
+
+        The run stops early:
+
+        - before an instruction, once total_cycles >= until_cycle;
+        - after an instruction (its interrupt dispatch included) that leaves
+          pc in stop_pcs (anything supporting ``in``);
+        - after an instruction during which stop() was called.
+
+        If step() raises, the exception propagates and steps_run holds the
+        number of instructions completed before the one that raised.
+
+        step() is looked up for every instruction, so a step() replaced on
+        the class or on the instance (a tracer, a coverage wrapper) still
+        sees every instruction."""
+        self._stop = False
+        done = 0
+        try:
+            while done < max_steps:
+                if until_cycle is not None and \
+                        self._total_cycles >= until_cycle:
+                    break
+                self.step()
+                done += 1
+                if self._stop:
+                    break
+                if stop_pcs is not None and self.pc in stop_pcs:
+                    break
+        except BaseException:
+            self.steps_run = done
+            raise
+        self._stop = False
+        return done
+
+    def stop(self):
+        """End the current run() after the instruction in progress.  For
+        devices and host code that must act between two instructions (an
+        internal reset, a changed clock)."""
+        self._stop = True
 
     def _check_interrupt_hold(self, address):
         """Set interrupt hold if the address is PSW or an interrupt
