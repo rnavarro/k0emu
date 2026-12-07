@@ -174,8 +174,9 @@ Their ASSUMPTIONS lists stay Python data.
 
 ## The reference and the gates
 
-- **Freeze point:** the Python models are frozen at the main commit that carries
-  the due-only contract work.  In-flight model changes land before the freeze, or
+- **Freeze point:** k0board main 4568914 (k0emu pin 622093f, due-only off),
+  the commit that carries the due-only contract work.  The reference for the
+  scheduler contract is `k0board/tests/due_contract.py` at 4568914.  In-flight model changes land before the freeze, or
   go straight into Rust afterwards.
 - **Port gate.** Every Rust device needs:
   - a differential test against its frozen Python model: random register writes,
