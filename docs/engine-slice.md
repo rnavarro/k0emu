@@ -33,25 +33,41 @@ million instructions (MGH077 / MWH089):
 Returns to Python per million instructions: about 12.6k / 9.5k today, and
 about 1.2k / 2.3k expected with this slice.
 
-## One scheduler of record
+## One scheduler of record: Python's, mirrored during a run
 
-The native scheduler owns the lazy-ticking bookkeeping for every lazily ticked
-device, Python devices included, with due-only semantics: `Bus.set_due_only`,
-`notify` and `sync_device`, as k0board's due contract defines them at
-4568914.
+Python's `Bus`, in due-only mode, stays the scheduler of record.  Python never
+runs while `k0n_run` runs, so during a run the native side is the only actor.
+It mirrors what it needs at entry and writes it back at every exit (LIMIT, PY
+including a rolled-back intc access, DUE, DISPATCH, and the error path) before
+any Python runs.
 
-- **Entries** are in registration order.  Each has a synced point and an
-  absolute due cycle.
-  - A **Rust** entry is a device in the engine (`k0emu-engine`'s Device trait),
-    mapped to bus addresses.
-  - A **Python** entry is a device still in Python.  Its `next_due` and its
-    interrupt horizon (`fastforward_horizon(counts=True)`) are handed over by
-    Python whenever Python reschedules it.
-- **Python's `Bus`**, with the slice on, delegates all lazy bookkeeping to the
-  native scheduler: tick, sync, sync_device, notify, reschedule and owed counts.
-  Python still ticks the Python devices: whenever the scheduler says one is due,
-  or one is synced, Python calls its tick and then hands back its new next_due
-  and horizon.
+- **At run entry, Python passes:**
+  - `elapsed`, `owed`;
+  - for each native entry (TM51): its synced point and absolute due, its order
+    in the pass, the handle, and the function pointers of its library's device
+    API;
+  - `py_due`: the earliest absolute due of the Python entries;
+  - `py_horizon`: the earliest absolute interrupt horizon of the lazily ticked
+    Python devices (synced + `fastforward_horizon(counts=True)`).  A lazily
+    ticked Python device with a real tick and no horizon makes it "now", so
+    every IF access exits;
+  - the intc mirror: the `_regs` buffer (re-taken every entry, because
+    `reset()` rebinds it), `_dirty`, `_result`, `bus.pending_interrupt`;
+  - the clock ratio, `prs_per_cpu()`.
+- **Build order**, with exit counts checked against the prediction after each
+  step: (1) the due pass, (2) IF access, (3) dispatch.
+- **At exit, Python writes back:**
+  - the native entries' synced and due;
+  - `elapsed`, `owed`;
+  - the intc mirror;
+  - `_ticks` on the counting devices (by elapsed after minus before);
+  - and then `_update_due()`.
+- **Between runs everything is ordinary Python state.** So deepcopy is the
+  existing handle clone, and the hidden-ROM IF reads, `_internal_reset` and the
+  fast-forward's `pending_interrupt` setter need nothing new.
+- **TM51 stays a k0board library.**  The CPU core calls it through C function
+  pointers, so the CPU is not merged into `k0emu-engine`.  `k0n_version` is
+  bumped, and `native.py` rejects a library with another version.
 
 ## The instruction loop
 
@@ -67,10 +83,12 @@ device, Python devices included, with due-only semantics: `Bus.set_due_only`,
   - Effects aimed at the intc are applied natively.  Effects aimed at Python
     (pin drives, violations, reset requests) end the run with `EXIT_EFFECTS`,
     *before* the instruction's halt rewind and interrupt check.  Python applies
-    them in order, then finishes the instruction.  Each effect carries the step
+    them in order, then finishes the instruction.  (Not needed in v1: TM51's tick
+    raises only interrupts, and its CR5n violation comes from a register write,
+    which exits.  Any other effect kind from a native pass is an error.)  Each effect carries the step
     number of the instruction that produced it, so violation stamps
     (`total_steps`, `stamp_step` meaning) are exact.
-- **Due point with a Python device due:** `EXIT_CROSS`.  Python performs the
+- **Due point with a Python device due:** `EXIT_DUE`, as today.  Python performs the
   pass in registration order, ticking Python devices itself and Rust devices
   through the device API.
 
@@ -104,7 +122,8 @@ plus k0board's `ConfiguredInterruptController`: sources, `dispatchable`,
 - `dispatch_log` and the registers are exposed to Python, for `machine_state`
   and the tests.
 - `bus.interrupt(device, name)` from a Python device goes into the native intc.
-- **Other Python readers and writers of the intc must reach the native one.**
+- **Other Python readers and writers of the intc** need nothing new: between
+  runs the intc is Python's.
   - The hidden-ROM self-programming service reads the request flags IF0L/IF0H/
     IF1L/IF1H (`KC2_IF_REGISTERS`, FFE0H-FFE3H) when a call starts and while its
     time is charged, for the 1FH stop.  It reads the native IF bytes under the
@@ -119,12 +138,10 @@ TM51 is k0board 6a8b8d6's `IntervalTimerDevice`: the port at feat/native-tm5n
 e2a6c86, updated with the 8-bit mask and the CR5n-rewrite violation, which is
 a Python-bound effect.
 
-- **Clock ratio:** the clock stays Python, and its ratio is held natively.
-  Python pushes a new ratio whenever `clock.generation` changes.  That happens
-  at run entry, and also in the middle of an exit: the X1 switch happens inside
-  the clock's tick (on `EXIT_CROSS`).  The clock first syncs every dependent,
-  so a native `sync_device(tm51)` converts at the old ratio, and Python pushes
-  the new ratio only after `_changed()`.
+- **Clock ratio:** the clock stays Python.  Its ratio is passed in at every run
+  entry.  It changes only in Python (a clock-register write, which exits, or
+  the clock's own due tick, which is a Python due point), and there the clock
+  syncs TM51 through the Python proxy at the old ratio before `_changed()`.
 - **Attribute writes from Python** (tests assign `_cr`, for example) go through
   the view into the native state.  The interval cache lives on the Python side
   and is keyed on values, so it recomputes.
@@ -140,12 +157,8 @@ Violation stamps use `total_steps`, which the native side reports.
 ## Copying
 
 Suites boot once and deep-copy per test, and k0board's `test_deepcopy.py` walks
-the object graph.
-
-- The native scheduler, its entries, the native intc and native TM51 copy into
-  new handles.
-- Python entries point at the copied Python devices, through the memo.
-- Owed counts and due points stay exact.
+the object graph.  Between runs the slice holds no state outside Python objects
+and the TM51 handle, which `RustDevice.__deepcopy__` already clones.
 
 ## Fallbacks: the slice is off, and the run is today's
 
@@ -167,9 +180,18 @@ the object graph.
    hashes identical to the Python engine on both boards, plus the pair anchor
    21,985,660.
 3. `test_deepcopy`, and a copied machine run against a fresh one.
+   - A shadow-check mode: on every IF access the native side would take
+     without flushing Python devices, it exits anyway, and Python asserts that
+     the full flush plus reschedule changed neither the intc registers nor any
+     due point.  This runs over boot plus 20M cycles on both boards.
+   - The exit counts measured after each step match the prediction.
 4. Timing on k0work6: interleaved, at least 5 pairs, under the flock, against
-   the shipped native CPU core.  The pair is timed separately.
-5. With hvac's facade: the hp-suite gate.
+   the shipped native CPU core.  The pair is timed separately.  Timing waits
+   until all three steps are native (due pass, IF access, dispatch).
+5. A hook-forced fallback (coverage, fault injection), timed with the slice on
+   and off.  The slice stays opt-in by environment variable until hp's hook use
+   is known.
+6. With hvac's facade: the hp-suite gate.
 
 ## Later (v2)
 
@@ -184,5 +206,5 @@ Then TMHn, TM00, the watchdog and the clock.
 
 - The slice is built on `perf/rust-core`.
 - `perf/native-cpu` (the shipped CPU core) is not touched.
-- The CPU core moves into `k0emu-engine` only on the slice branch, so one
-  library can hold the CPU, scheduler and devices; it is built in k0board.
+- The CPU core stays in `k0emu-native`.  Native devices stay in their board's
+  library, reached through function pointers.
