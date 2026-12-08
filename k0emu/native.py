@@ -89,6 +89,10 @@ typedef struct {
     uint64_t py_horizon;
     uint32_t shadow, shadow_hit;
     uint64_t accesses;
+    uint32_t dispatch;
+    uint64_t *log;
+    uint32_t log_cap, log_len;
+    const uint16_t *src_vector;
 } k0n_slice;
 uint32_t k0n_version(void);
 uint32_t k0n_run(k0n_state *st, const k0n_map *map);
@@ -153,7 +157,7 @@ class Native:
         self._devices = ()          # (device, kind, writable, hs) per buffer
         self.stats = {"native": 0, "python": 0, "due": 0, "dispatch": 0,
                       "calls": 0, "passes": 0, "accesses": 0,
-                      "shadow": 0}
+                      "shadow": 0, "dispatched": 0}
         self.cmap.slice = self.ffi.NULL
         self._slice_wanted = os.environ.get("K0EMU_SLICE", "") not in ("", "0")
         self._slice = None          # _SliceSetup while the slice is in use
@@ -323,6 +327,7 @@ class Native:
                     # an exception leaves the run)
                     stats["passes"] += sl.leave(bus, st)
                     stats["accesses"] += sl.c.accesses
+                    stats["dispatched"] += sl.c.log_len
                     if reason == EXIT_DEVICE:
                         done += st.done
                         raise sl.failure()
@@ -459,11 +464,20 @@ class _SliceSetup:
         self.c.src_bit = self._bits
         self.c.nsources = len(sources)
         self.c.intc_order = bus._order[intc]
+        self._vectors = ffi.new("uint16_t[]", [s[2] for s in sources])
+        self.c.src_vector = self._vectors
+        self._log = ffi.new("uint64_t[]", 2 * self.LOG_CAP)
+        self.c.log = self._log
+        self.c.log_cap = self.LOG_CAP
+        self.counts_acks = _counts_acks(intc)
+        self.c.dispatch = 1 if (self.counts_acks is not None
+                                and _plain_dispatch(native, bus, sources)) else 0
         for i, (device, source) in enumerate(entries):
             e = self._entries[i]
             e.order = bus._order[device]
             e.source = source
         self._pending = {}
+        self.dispatched = 0
 
     def map_intc(self, native, bus):
         """Hand the controller's registers to the native core (KIND_INTC),
@@ -485,7 +499,17 @@ class _SliceSetup:
                 native._off[address] = registers[address]
                 native._hs[address] = 1 if intc.high_speed else 0
 
+    LOG_CAP = 1024
+
     def still_valid(self, bus):
+        if self.c.dispatch:
+            fields = vars(bus.processor)
+            for name in _DISPATCH_METHODS:
+                if name in fields:
+                    return False
+            if "acknowledge_interrupt" in vars(bus) or \
+                    "acknowledge_interrupt" in vars(self.intc):
+                return False
         return (bus._due_only and bus._lazy_intc is self.intc
                 and tuple(id(d) for d in bus._timed) == self._timed_ids)
 
@@ -517,6 +541,7 @@ class _SliceSetup:
         c.failed = -1
         c.accesses = 0
         c.shadow_hit = 0
+        c.log_len = 0
         horizon = NEVER
         for device in self.python_called:
             fn = getattr(device, "fastforward_horizon", None)
@@ -566,6 +591,7 @@ class _SliceSetup:
         c = self.c
         passes = c.passes
         if (not passes and c.failed < 0 and not c.accesses
+                and not c.log_len
                 and c.elapsed == self._elapsed0
                 and c.intc_dirty == self._dirty0):
             return 0
@@ -590,6 +616,18 @@ class _SliceSetup:
             else:
                 bus.pending_interrupt = self._interrupt(c.pending,
                                                         st.pending_high)
+        n = c.log_len
+        if n:
+            # Processor._dispatch's acknowledge: the controller's count and
+            # log, in order (ConfiguredInterruptController).
+            if self.counts_acks:
+                intc.acknowledged += n
+                log = intc.dispatch_log
+                if log is not None:
+                    raw = self._log
+                    for i in range(n):
+                        log.append((int(raw[2 * i]), int(raw[2 * i + 1])))
+            self.dispatched += n
         bus._update_due()
         return passes
 
@@ -627,4 +665,44 @@ class _SliceSetup:
 
 
 def _always(device, name):
+    return True
+
+
+# Processor methods native dispatch reproduces: replaced on the instance or
+# the class, dispatch returns to Python.
+_DISPATCH_METHODS = ("_dispatch", "_push", "_push_word", "read_psw",
+                     "write_psw", "read_sp", "write_sp", "read_memory_word")
+
+
+def _counts_acks(intc):
+    """How the controller's acknowledge_interrupt behaves, if native
+    dispatch reproduces it: False for InterruptControllerDevice's own, True
+    for k0board's ConfiguredInterruptController (it also counts and logs),
+    None otherwise."""
+    from k0emu.devices import InterruptControllerDevice
+    method = type(intc).acknowledge_interrupt
+    if method is InterruptControllerDevice.acknowledge_interrupt:
+        return False
+    if (method.__qualname__ == "ConfiguredInterruptController.acknowledge_interrupt"
+            and method.__module__ == "k0board.devices.interrupt"):
+        return True
+    return None
+
+
+def _plain_dispatch(native, bus, sources):
+    """True if native dispatch can reproduce Processor._dispatch on this bus:
+    the processor's dispatch path unreplaced, and every vector plain."""
+    from k0emu.processor import Processor
+    proc = bus.processor
+    fields = vars(proc)
+    for name in _DISPATCH_METHODS:
+        if name in fields or getattr(type(proc), name) is not getattr(
+                Processor, name):
+            return False
+    if "acknowledge_interrupt" in vars(bus):
+        return False
+    for _offset, _bit, vector in sources:
+        for address in (vector, (vector + 1) & 0xFFFF):
+            if native._kind[address] not in (KIND_RAM, KIND_ROM, KIND_READ):
+                return False
     return True

@@ -92,6 +92,15 @@ pub struct SliceC {
     pub shadow_hit: u32,
     /// Out: controller register accesses handled natively.
     pub accesses: u64,
+    /// Interrupt dispatch: 0 returns to Python (EXIT_DISPATCH), 1 natively.
+    pub dispatch: u32,
+    /// Dispatches made natively, as (source index, total cycles) pairs, for
+    /// Python to count (`acknowledged`) and log (`dispatch_log`).
+    pub log: *mut u64,
+    pub log_cap: u32,
+    pub log_len: u32,
+    /// Per source: its vector address (plain-readable, checked by Python).
+    pub src_vector: *const u16,
 }
 
 /// Borrowed views of a SliceC's arrays for the duration of one run.
@@ -158,6 +167,37 @@ impl<'a> Slice<'a> {
         }
         self.c.accesses += 1;
         Ok(())
+    }
+
+    /// Whether the pending interrupt can be dispatched natively now.
+    pub fn may_dispatch(&self) -> bool {
+        self.c.dispatch != 0 && self.c.pending >= 0 && self.regs.is_some()
+            && self.c.log_len < self.c.log_cap
+    }
+
+    /// bus.acknowledge_interrupt(pending): the controller's
+    /// acknowledge_interrupt (counted and logged), then no interrupt pending.
+    /// Returns (vector index, high priority).
+    pub fn acknowledge(&mut self, total: u64) -> (usize, bool) {
+        let s = self.c.pending as usize;
+        let high = self.pending_high;
+        unsafe {
+            let at = self.c.log.add(2 * self.c.log_len as usize);
+            *at = s as u64;
+            *at.add(1) = total;
+        }
+        self.c.log_len += 1;
+        if let Some(regs) = self.regs.as_deref_mut() {
+            regs[self.offsets[s] as usize] &= !self.bits[s];
+        }
+        self.c.intc_dirty = 1;
+        self.c.pending = -1;
+        self.pending_high = false;
+        (s, high)
+    }
+
+    pub fn vector(&self, source: usize) -> u16 {
+        unsafe { *self.c.src_vector.add(source) }
     }
 
     pub fn pending(&self) -> bool {

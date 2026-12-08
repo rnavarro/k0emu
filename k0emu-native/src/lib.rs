@@ -143,6 +143,42 @@ pub unsafe extern "C" fn k0n_run(st: *mut State, map: *const MapC) -> u32 {
     }
 }
 
+/// Processor._dispatch(psw, bus.pending_interrupt), natively when the
+/// slice allows it and every byte it touches is plain: the stack bytes it
+/// pushes and the vector it reads.  None: Python dispatches.
+fn dispatch(cpu: &mut Cpu, psw: u8, total: u64) -> Option<()> {
+    let vectors = match cpu.sl.as_ref() {
+        Some(s) if s.may_dispatch() => s.c.pending as usize,
+        _ => return None,
+    };
+    let _ = vectors;
+    let sp = cpu.read_sp().ok()?;
+    for k in 1..=3u16 {
+        if cpu.map.kind[sp.wrapping_sub(k) as usize] != cpu::KIND_RAM {
+            return None;
+        }
+    }
+    let (source, high) = cpu.sl.as_mut().unwrap().acknowledge(total);
+    let vector = cpu.sl.as_ref().unwrap().vector(source);
+    // From here on nothing can fail: the stack is plain RAM, PSW and SP are
+    // plain memory (checked by Python), and the vector was checked by
+    // Python when it filled the vector table.
+    cpu.push(psw).ok()?;
+    let mut p = psw & !IE;
+    if high {
+        p &= !ISP;
+    } else {
+        p |= ISP;
+    }
+    cpu.write_psw(p).ok()?;
+    let pc = cpu.pc;
+    cpu.push_word(pc).ok()?;
+    let lo = cpu.read_memory(vector).ok()? as u16;
+    let hi = cpu.read_memory(vector.wrapping_add(1)).ok()? as u16;
+    cpu.pc = (hi << 8) + lo;
+    Some(())
+}
+
 fn run(st: &mut State, mut cpu: Cpu, mut trace: Option<&mut [u8]>, stop: Option<&[u8]>) -> u32 {
     cpu.pc = st.pc as u16;
     cpu.inst = st.inst_cycles as u64;
@@ -235,8 +271,18 @@ fn run(st: &mut State, mut cpu: Cpu, mut trace: Option<&mut [u8]>, stop: Option<
             // read_psw() cannot fail: PSW is plain memory (checked by Python)
             let psw = cpu.read_psw().unwrap_or(0);
             if psw & IE != 0 && (psw & ISP != 0 || pending_high) {
-                reason = EXIT_DISPATCH;
-                break;
+                match dispatch(&mut cpu, psw, total) {
+                    Some(()) => {
+                        pending = false;
+                        pending_high = false;
+                        let s = cpu.sl.as_ref().unwrap();
+                        due = s.due_rel(owed);
+                    }
+                    None => {
+                        reason = EXIT_DISPATCH;
+                        break;
+                    }
+                }
             }
         }
         done += 1;
