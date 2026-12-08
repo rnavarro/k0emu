@@ -33,13 +33,17 @@ EXIT_LIMIT = 0
 EXIT_PY = 1
 EXIT_DUE = 2
 EXIT_DISPATCH = 3
+EXIT_DEVICE = 8
 EXIT_ERROR = 9
+VERSION = 2
+NEVER = 1 << 62
 NONE = (1 << 64) - 1
 
 KIND_DEVICE = 0
 KIND_RAM = 1
 KIND_ROM = 2
 KIND_READ = 3
+KIND_INTC = 4
 
 _CDEF = """
 typedef struct {
@@ -58,7 +62,34 @@ typedef struct {
     uint32_t nbufs;
     uint8_t *trace;
     const uint8_t *stop;
+    void *slice;
 } k0n_map;
+typedef struct {
+    void *handle;
+    void *tick, *effects, *due;
+    uint64_t synced, abs_due;
+    uint32_t order;
+    int32_t source;
+    int64_t ratio_num, ratio_den;
+} k0n_entry;
+typedef struct {
+    uint64_t elapsed, py_due;
+    uint8_t *regs;
+    uint32_t intc_order, intc_dirty;
+    int32_t result;
+    uint32_t result_high;
+    int32_t pending;
+    uint32_t nsources;
+    const uint8_t *src_offset;
+    const uint8_t *src_bit;
+    uint32_t nentries;
+    k0n_entry *entries;
+    uint64_t passes;
+    int32_t failed;
+    uint64_t py_horizon;
+    uint32_t shadow, shadow_hit;
+    uint64_t accesses;
+} k0n_slice;
 uint32_t k0n_version(void);
 uint32_t k0n_run(k0n_state *st, const k0n_map *map);
 """
@@ -103,6 +134,10 @@ class Native:
     def __init__(self, path):
         self.ffi, self.lib = _load(path)
         self.path = path
+        version = self.lib.k0n_version()
+        if version != VERSION:
+            raise RuntimeError("%s: native core version %d, need %d"
+                               % (path, version, VERSION))
         self.state = self.ffi.new("k0n_state *")
         self.cmap = self.ffi.new("k0n_map *")
         self._kind = self.ffi.new("uint8_t[65536]")
@@ -117,7 +152,11 @@ class Native:
         self._usable = False
         self._devices = ()          # (device, kind, writable, hs) per buffer
         self.stats = {"native": 0, "python": 0, "due": 0, "dispatch": 0,
-                      "calls": 0}
+                      "calls": 0, "passes": 0, "accesses": 0,
+                      "shadow": 0}
+        self.cmap.slice = self.ffi.NULL
+        self._slice_wanted = os.environ.get("K0EMU_SLICE", "") not in ("", "0")
+        self._slice = None          # _SliceSetup while the slice is in use
 
     def __deepcopy__(self, memo):
         # cffi objects do not copy; a copied machine gets a fresh backend on
@@ -186,6 +225,14 @@ class Native:
         if signature != self._signature:
             self._usable = self._build(bus)
             self._signature = signature
+            self._slice = (_SliceSetup.build(self, bus)
+                           if self._usable and self._slice_wanted else None)
+            if self._slice is not None:
+                self._slice.map_intc(self, bus)
+        if self._slice is not None and not self._slice.still_valid(bus):
+            self._slice = None
+            self._signature = None
+            return False
         if not self._usable:
             return False
         for device, kind, writable, high_speed in self._devices:
@@ -256,10 +303,14 @@ class Native:
                 st.due = bus._due
                 st.until_cycle = NONE if until_cycle is None else until_cycle
                 st.max_steps = max_steps - done
+                sl = self._slice
+                if sl is not None:
+                    sl.enter(bus, keep)
+                    cmap.slice = sl.c
+                else:
+                    cmap.slice = ffi.NULL
                 reason = lib.k0n_run(st, cmap)
                 stats["calls"] += 1
-                if reason == EXIT_ERROR:
-                    raise RuntimeError("native core failed (panic)")
                 proc.pc = st.pc
                 proc._inst_cycles = st.inst_cycles
                 proc.run_state = st.run_state
@@ -267,6 +318,22 @@ class Native:
                 proc._halt_rewind_pending = bool(st.halt_rewind_pending)
                 proc._total_cycles = st.total_cycles
                 bus._owed = st.owed
+                if sl is not None:
+                    # the mirror back before any Python runs (and before
+                    # an exception leaves the run)
+                    stats["passes"] += sl.leave(bus, st)
+                    stats["accesses"] += sl.c.accesses
+                    if reason == EXIT_DEVICE:
+                        done += st.done
+                        raise sl.failure()
+                if reason == EXIT_ERROR:
+                    # (a panic: the state is unspecified, but what the
+                    # native side holds is written back first)
+                    raise RuntimeError("native core failed (panic)")
+                if sl is not None and sl.c.shadow_hit:
+                    stats["shadow"] += 1
+                    if sl.shadow_mode != "2":
+                        sl.shadow_check(bus)
                 done += st.done
                 stats["native"] += st.done
                 if reason == EXIT_LIMIT:
@@ -314,3 +381,250 @@ class Native:
                 if pending is not None and (
                         (psw & 0x02) or pending.high_priority):
                     proc._dispatch(psw, pending)
+
+
+class _SliceSetup:
+    """The due-path slice for one bus (docs/engine-slice.md): which timed
+    devices are native entries, and the mirror of Python's due-only
+    bookkeeping passed to the native core at each run entry and written back
+    at each exit."""
+
+    @classmethod
+    def build(cls, native, bus):
+        from k0emu.devices import InterruptControllerDevice
+        from k0emu.rustdev import RustDevice
+        intc = bus._lazy_intc
+        if intc is None or not isinstance(intc, InterruptControllerDevice):
+            return None
+        for name in ("tick", "interrupt", "_changed", "acknowledge_interrupt",
+                     "lazy_next_due"):
+            if name in vars(intc):
+                return None
+        if (type(intc).tick is not InterruptControllerDevice.tick
+                or type(intc).interrupt is not InterruptControllerDevice.interrupt
+                or type(intc)._changed is not InterruptControllerDevice._changed):
+            return None
+        entries = []
+        for device in bus._timed:
+            if not isinstance(device, RustDevice):
+                continue
+            fields = vars(device)
+            if ("tick" in fields or "next_due" in fields
+                    or type(device).tick is not RustDevice.tick
+                    or type(device).next_due is not RustDevice.next_due
+                    or len(device.interrupts) != 1
+                    or not hasattr(device, "_ratio")):
+                continue
+            try:
+                device._lib.k0e_dev_due
+            except AttributeError:
+                continue
+            source = intc._connections.get((device, device.interrupts[0]))
+            if source is None:
+                continue
+            entries.append((device, source))
+        if not entries:
+            return None
+        if not bus._due_only:
+            # Exact either way (k0board's due contract); the slice mirrors
+            # the due-only bookkeeping.
+            bus.set_due_only(True)
+            if not bus._due_only:
+                return None
+        return cls(native, bus, intc, entries)
+
+    def __init__(self, native, bus, intc, entries):
+        ffi = self.ffi = native.ffi
+        self.intc = intc
+        self.devices = tuple(d for d, _ in entries)
+        native_set = set(self.devices)
+        self.python_timed = tuple(d for d in bus._timed if d not in native_set)
+        # Lazily ticked Python devices whose tick runs: their interrupt
+        # horizon bounds how long an IF access may leave them behind.
+        self.python_called = tuple(d for d in bus._called
+                                   if d not in native_set)
+        self.counted = tuple(bus._counted)
+        self._timed_ids = tuple(id(d) for d in bus._timed)
+        self.c = ffi.new("k0n_slice *")
+        self.shadow_mode = os.environ.get("K0EMU_SLICE_SHADOW", "")
+        self.c.shadow = 1 if self.shadow_mode not in ("", "0") else 0
+        self._entries = ffi.new("k0n_entry[]", len(entries))
+        self.c.entries = self._entries
+        self.c.nentries = len(entries)
+        sources = intc._SOURCES
+        self._offsets = ffi.new("uint8_t[]", [s[0] for s in sources])
+        self._bits = ffi.new("uint8_t[]", [s[1] for s in sources])
+        self.vectors = tuple(s[2] for s in sources)
+        self.c.src_offset = self._offsets
+        self.c.src_bit = self._bits
+        self.c.nsources = len(sources)
+        self.c.intc_order = bus._order[intc]
+        for i, (device, source) in enumerate(entries):
+            e = self._entries[i]
+            e.order = bus._order[device]
+            e.source = source
+        self._pending = {}
+
+    def map_intc(self, native, bus):
+        """Hand the controller's registers to the native core (KIND_INTC),
+        when its read and write are InterruptControllerDevice's own."""
+        from k0emu.devices import InterruptControllerDevice
+        intc = self.intc
+        cls = type(intc)
+        if ("read" in vars(intc) or "write" in vars(intc)
+                or "wait_cycles" in vars(intc)
+                or cls.read is not InterruptControllerDevice.read
+                or cls.write is not InterruptControllerDevice.write
+                or cls.wait_cycles is not BaseDevice.wait_cycles):
+            return
+        devices = bus._devices_by_address
+        registers = bus._device_registers_by_address
+        for address in range(len(devices)):
+            if devices[address] is intc and registers[address] < 12:
+                native._kind[address] = KIND_INTC
+                native._off[address] = registers[address]
+                native._hs[address] = 1 if intc.high_speed else 0
+
+    def still_valid(self, bus):
+        return (bus._due_only and bus._lazy_intc is self.intc
+                and tuple(id(d) for d in bus._timed) == self._timed_ids)
+
+    def _ptr(self, other_ffi, cdata):
+        return self.ffi.cast("void *", int(other_ffi.cast("uintptr_t", cdata)))
+
+    def enter(self, bus, keep):
+        c = self.c
+        intc = self.intc
+        abs_due = bus._abs_due
+        synced = bus._synced
+        c.elapsed = bus._elapsed
+        py_due = NEVER
+        for device in self.python_timed:
+            d = abs_due[device]
+            if d < py_due:
+                py_due = d
+        c.py_due = py_due
+        regs = self.ffi.from_buffer(intc._regs, require_writable=True)
+        keep.append(regs)
+        c.regs = regs
+        c.intc_dirty = 1 if intc._dirty else 0
+        result = intc._result
+        c.result = -1 if result is None else result.source_index
+        c.result_high = 1 if (result is not None and result.high_priority) else 0
+        pending = bus.pending_interrupt
+        c.pending = -1 if pending is None else pending.source_index
+        c.passes = 0
+        c.failed = -1
+        c.accesses = 0
+        c.shadow_hit = 0
+        horizon = NEVER
+        for device in self.python_called:
+            fn = getattr(device, "fastforward_horizon", None)
+            if fn is None:
+                horizon = 0            # cannot bound it: flush every time
+                break
+            h = fn(_always)
+            if h is not None:
+                h += synced[device]
+                if h < horizon:
+                    horizon = h
+        c.py_horizon = horizon
+        self._dirty0 = c.intc_dirty
+        self._elapsed0 = c.elapsed
+        for i, device in enumerate(self.devices):
+            e = self._entries[i]
+            dffi, lib = device._ffi, device._lib
+            e.handle = self._ptr(dffi, device._handle)
+            e.tick = self._ptr(dffi, lib.k0e_dev_tick)
+            e.effects = self._ptr(dffi, lib.k0e_dev_effects)
+            e.due = self._ptr(dffi, lib.k0e_dev_due)
+            e.synced = synced[device]
+            e.abs_due = abs_due[device]
+            p, q = device._ratio()
+            e.ratio_num = p
+            e.ratio_den = q
+
+    def _interrupt(self, index, high):
+        if index < 0:
+            return None
+        key = (index, bool(high))
+        obj = self._pending.get(key)
+        if obj is None:
+            from k0emu.bus import PendingInterrupt
+            obj = self._pending[key] = PendingInterrupt(
+                index, bool(high), self.vectors[index])
+        return obj
+
+    @staticmethod
+    def _same(obj, index, high):
+        if obj is None:
+            return index < 0
+        return obj.source_index == index and bool(obj.high_priority) == bool(high)
+
+    def leave(self, bus, st):
+        """Write the mirror back; returns the number of native passes."""
+        c = self.c
+        passes = c.passes
+        if (not passes and c.failed < 0 and not c.accesses
+                and c.elapsed == self._elapsed0
+                and c.intc_dirty == self._dirty0):
+            return 0
+        intc = self.intc
+        synced = bus._synced
+        abs_due = bus._abs_due
+        bus._elapsed = c.elapsed
+        for i, device in enumerate(self.devices):
+            e = self._entries[i]
+            synced[device] = e.synced
+            abs_due[device] = e.abs_due
+        delta = c.elapsed - self._elapsed0
+        if delta:
+            for device in self.counted:
+                device._ticks += delta
+        intc._dirty = bool(c.intc_dirty)
+        if not self._same(intc._result, c.result, c.result_high):
+            intc._result = self._interrupt(c.result, c.result_high)
+        if not self._same(bus.pending_interrupt, c.pending, st.pending_high):
+            if self._same(intc._result, c.pending, st.pending_high):
+                bus.pending_interrupt = intc._result
+            else:
+                bus.pending_interrupt = self._interrupt(c.pending,
+                                                        st.pending_high)
+        bus._update_due()
+        return passes
+
+    def shadow_check(self, bus):
+        """K0EMU_SLICE_SHADOW: the native core would have done this IF access
+        bringing only the native devices up to date.  Check that bringing
+        every device up to date (what Python does) changes neither the
+        controller's registers nor any Python device's due point."""
+        intc = self.intc
+        abs_due = bus._abs_due
+        if self.shadow_mode != "3":
+            for device in self.devices:
+                bus.sync_device(device)
+        regs = bytes(intc._regs)
+        before = [abs_due[d] for d in self.python_timed]
+        bus.sync()
+        after = [abs_due[d] for d in self.python_timed]
+        if bytes(intc._regs) != regs or after != before:
+            changed = [d.name for d, x, y in zip(self.python_timed, before,
+                                                  after) if x != y]
+            raise AssertionError(
+                "slice shadow check failed at cycle %d: registers %s -> %s, "
+                "due changed for %s" % (bus.processor.total_cycles, regs.hex(),
+                                        bytes(intc._regs).hex(), changed))
+
+    def failure(self):
+        from k0emu.rustdev import NativeError
+        device = self.devices[self.c.failed]
+        try:
+            text = device._text(error=1)
+        except Exception:
+            text = "?"
+        return NativeError("%s: native due pass failed: %s"
+                           % (device.name, text))
+
+
+def _always(device, name):
+    return True

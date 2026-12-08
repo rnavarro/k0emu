@@ -304,6 +304,28 @@ macro_rules! export_device_api {
                 })
             }
 
+            /// next_due as an i64 in `out`: -1 for None, saturated at
+            /// i64::MAX.  For a native caller (the CPU core's due pass).
+            #[no_mangle]
+            pub unsafe extern "C" fn k0e_dev_due(h: *mut Handle, inp: *const i64, ninp: usize,
+                                                 out: *mut i64) -> i32 {
+                guard(h, || {
+                    let handle = &mut *h;
+                    match handle.device.next_due(inputs(inp, ninp)) {
+                        Ok(v) => {
+                            *out = match v {
+                                None => -1,
+                                Some(x) if x > i64::MAX as i128 => i64::MAX,
+                                Some(x) if x < 0 => 0,
+                                Some(x) => x as i64,
+                            };
+                            OK
+                        }
+                        Err(e) => { handle.error = e.0; ERROR }
+                    }
+                })
+            }
+
             /// Any other model method; its result as typed JSON in the buffer.
             #[no_mangle]
             pub unsafe extern "C" fn k0e_dev_call(h: *mut Handle, name: *const u8, nlen: usize,

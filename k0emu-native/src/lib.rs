@@ -10,11 +10,13 @@ mod cpu;
 mod ops;
 mod ops61;
 mod ops71;
+pub mod dslice;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use cpu::{Cpu, Map, CY, HALTED, IE, ISP, RUNNING};
+use dslice::{Slice, SliceC};
 
 /// run() stopped because a limit was reached: max_steps, until_cycle, or an
 /// instruction left pc in the stop set.
@@ -29,6 +31,9 @@ pub const EXIT_DUE: u32 = 2;
 /// An instruction ran natively (its cycles owed), and an interrupt is to be
 /// dispatched after it: Python dispatches it.  Not counted in `done`.
 pub const EXIT_DISPATCH: u32 = 3;
+/// A native device (slice entry `failed`) reported an error mid-pass.  The
+/// state is written back but the instruction is not finished.
+pub const EXIT_DEVICE: u32 = 8;
 /// A panic was caught.  The state is unspecified.
 pub const EXIT_ERROR: u32 = 9;
 
@@ -66,13 +71,15 @@ pub struct MapC {
     pub nbufs: u32,
     pub trace: *mut u8,
     pub stop: *const u8,
+    /// The due-path slice, or null (see slice.rs).
+    pub slice: *mut SliceC,
 }
 
 const SPACE: usize = 0x10000;
 
 #[no_mangle]
 pub extern "C" fn k0n_version() -> u32 {
-    1
+    2
 }
 
 /// Run instructions until a limit or until Python must take over; see the
@@ -110,8 +117,21 @@ pub unsafe extern "C" fn k0n_run(st: *mut State, map: *const MapC) -> u32 {
     } else {
         Some(slice::from_raw_parts(m.stop, SPACE))
     };
+    let sl = if m.slice.is_null() {
+        None
+    } else {
+        let c = &mut *m.slice;
+        let regs = if c.regs.is_null() { None } else { Some(slice::from_raw_parts_mut(c.regs, 12)) };
+        let ns = c.nsources as usize;
+        let offsets = if ns == 0 { &[][..] } else { slice::from_raw_parts(c.src_offset, ns) };
+        let bits = if ns == 0 { &[][..] } else { slice::from_raw_parts(c.src_bit, ns) };
+        let ne = c.nentries as usize;
+        let entries = if ne == 0 { &mut [][..] } else { slice::from_raw_parts_mut(c.entries, ne) };
+        let pending_high = st.pending_high != 0;
+        Some(Slice { c, regs, offsets, bits, entries, pending_high, owed: 0, flushed: false })
+    };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let cpu = Cpu::new(Map { kind, buf, off, hs }, bufs);
+        let cpu = Cpu::new(Map { kind, buf, off, hs }, bufs, sl);
         run(st, cpu, trace, stop)
     }));
     match result {
@@ -129,11 +149,11 @@ fn run(st: &mut State, mut cpu: Cpu, mut trace: Option<&mut [u8]>, stop: Option<
     cpu.run_state = st.run_state;
     cpu.delayed = st.interrupt_delayed != 0;
     cpu.halt_pending = st.halt_rewind_pending != 0;
-    let pending = st.pending != 0;
-    let pending_high = st.pending_high != 0;
+    let mut pending = st.pending != 0;
+    let mut pending_high = st.pending_high != 0;
     let mut total = st.total_cycles;
     let mut owed = st.owed;
-    let due = st.due;
+    let mut due = st.due;
     let mut done: u64 = 0;
     let reason;
 
@@ -155,7 +175,19 @@ fn run(st: &mut State, mut cpu: Cpu, mut trace: Option<&mut [u8]>, stop: Option<
         cpu.begin_instruction();
         cpu.run_state = RUNNING;
         cpu.inst = 0;
-        if ops::execute(&mut cpu).is_err() {
+        if let Some(s) = cpu.sl.as_mut() {
+            s.owed = owed;
+        }
+        let executed = ops::execute(&mut cpu);
+        if let Some(s) = cpu.sl.as_mut() {
+            if s.flushed {
+                // a native controller access flushed the owed cycles
+                s.flushed = false;
+                owed = s.owed;
+                due = s.due_rel(owed);
+            }
+        }
+        if executed.is_err() {
             cpu.rollback();
             cpu.pc = pc0;
             cpu.inst = saved.0;
@@ -168,11 +200,28 @@ fn run(st: &mut State, mut cpu: Cpu, mut trace: Option<&mut [u8]>, stop: Option<
         let c = cpu.inst;
         total += c;
         if owed + c >= due {
-            st.last_cycles = c;
-            reason = EXIT_DUE;
-            break;
+            match cpu.sl.as_mut() {
+                Some(s) if !s.python_due(s.c.elapsed + owed + c) => {
+                    let now = s.c.elapsed + owed;
+                    if s.pass(now, now + c).is_err() {
+                        owed = 0;
+                        reason = EXIT_DEVICE;
+                        break;
+                    }
+                    owed = 0;
+                    pending = s.pending();
+                    pending_high = s.pending_high;
+                    due = s.due_rel(0);
+                }
+                _ => {
+                    st.last_cycles = c;
+                    reason = EXIT_DUE;
+                    break;
+                }
+            }
+        } else {
+            owed += c;
         }
-        owed += c;
         if cpu.halt_pending {
             cpu.halt_pending = false;
             if !pending {
@@ -207,6 +256,9 @@ fn run(st: &mut State, mut cpu: Cpu, mut trace: Option<&mut [u8]>, stop: Option<
     st.halt_rewind_pending = cpu.halt_pending as u32;
     st.total_cycles = total;
     st.owed = owed;
+    st.due = due;
+    st.pending = pending as u32;
+    st.pending_high = pending_high as u32;
     st.done = done;
     st.exit_reason = reason;
     reason

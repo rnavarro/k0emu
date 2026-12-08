@@ -10,6 +10,10 @@ pub const KIND_DEVICE: u8 = 0; // anything not plain: Python must do it
 pub const KIND_RAM: u8 = 1; // plain MemoryDevice, writable
 pub const KIND_ROM: u8 = 2; // plain MemoryDevice, not writable: writes dropped
 pub const KIND_READ: u8 = 3; // plain reads (plain_read device), writes -> Python
+pub const KIND_INTC: u8 = 4; // the slice's interrupt controller register (off = register)
+
+/// Journal buffer id for the interrupt controller's registers.
+const INTC_BUF: u8 = 255;
 
 pub const PSW_ADDRESS: u16 = 0xFF1E;
 pub const SP_ADDRESS: u16 = 0xFF1C;
@@ -64,10 +68,13 @@ pub struct Cpu<'a> {
     pub halt_pending: bool,
     pub run_state: u32,
     journal: Vec<(u8, u32, u8)>, // (buffer, offset, old value)
+    /// The due-path slice, when in use (see dslice.rs).
+    pub sl: Option<crate::dslice::Slice<'a>>,
+    intc_dirty0: u32,
 }
 
 impl<'a> Cpu<'a> {
-    pub fn new(map: Map<'a>, bufs: Vec<&'a mut [u8]>) -> Self {
+    pub fn new(map: Map<'a>, bufs: Vec<&'a mut [u8]>, sl: Option<crate::dslice::Slice<'a>>) -> Self {
         Cpu {
             map,
             bufs,
@@ -77,19 +84,56 @@ impl<'a> Cpu<'a> {
             halt_pending: false,
             run_state: RUNNING,
             journal: Vec::with_capacity(16),
+            sl,
+            intc_dirty0: 0,
         }
     }
 
     // -- memory -----------------------------------------------------------
 
     #[inline]
-    fn plain_read(&self, a: u16) -> R<u8> {
+    fn plain_read(&mut self, a: u16) -> R<u8> {
         let i = a as usize;
-        if self.map.kind[i] == KIND_DEVICE {
+        match self.map.kind[i] {
+            KIND_DEVICE => Err(Py),
+            KIND_INTC => self.intc_access(i, None),
+            _ => {
+                let b = self.map.buf[i] as usize;
+                Ok(self.bufs[b][self.map.off[i] as usize])
+            }
+        }
+    }
+
+    /// A CPU access to an interrupt controller register, natively: Bus.read
+    /// / Bus.write of a sync_on_access register in due-only mode, where only
+    /// the native devices are brought up to date (see dslice.rs for when the
+    /// Python devices may be left behind).
+    fn intc_access(&mut self, i: usize, write: Option<u8>) -> R<u8> {
+        let reg = self.map.off[i] as usize;
+        let s = match self.sl.as_mut() {
+            Some(s) => s,
+            None => return Err(Py),
+        };
+        if !s.may_access(reg, write.is_some()) {
             return Err(Py);
         }
-        let b = self.map.buf[i] as usize;
-        Ok(self.bufs[b][self.map.off[i] as usize])
+        if s.sync_natives().is_err() {
+            return Err(Py);
+        }
+        let regs = match s.regs.as_deref_mut() {
+            Some(r) => r,
+            None => return Err(Py),
+        };
+        let old = regs[reg];
+        if let Some(v) = write {
+            self.journal.push((INTC_BUF, reg as u32, old));
+            regs[reg] = v;
+            s.c.intc_dirty = 1;
+        }
+        if s.reschedule_natives().is_err() {
+            return Err(Py);
+        }
+        Ok(old)
     }
 
     #[inline]
@@ -105,6 +149,7 @@ impl<'a> Cpu<'a> {
                 Ok(())
             }
             KIND_ROM => Ok(()), // MemoryDevice(writable=False).write: no effect
+            KIND_INTC => self.intc_access(i, Some(v)).map(|_| ()),
             _ => Err(Py),
         }
     }
@@ -147,12 +192,28 @@ impl<'a> Cpu<'a> {
     /// Undo every write of the current instruction.
     pub fn rollback(&mut self) {
         while let Some((b, o, old)) = self.journal.pop() {
-            self.bufs[b as usize][o as usize] = old;
+            if b == INTC_BUF {
+                if let Some(regs) = self.sl.as_mut().and_then(|s| s.regs.as_deref_mut()) {
+                    regs[o as usize] = old;
+                }
+            } else {
+                self.bufs[b as usize][o as usize] = old;
+            }
+        }
+        // A native device brought up to date by a rolled-back access stays
+        // so (idempotent: Python's sync finds it current); the controller's
+        // registers and dirty flag are restored.
+        let d0 = self.intc_dirty0;
+        if let Some(s) = self.sl.as_mut() {
+            s.c.intc_dirty = d0;
         }
     }
 
     pub fn begin_instruction(&mut self) {
         self.journal.clear();
+        if let Some(s) = self.sl.as_ref() {
+            self.intc_dirty0 = s.c.intc_dirty;
+        }
     }
 
     // -- instruction stream -------------------------------------------------

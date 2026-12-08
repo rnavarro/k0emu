@@ -37,6 +37,7 @@ int32_t k0e_dev_write(k0e_handle *h, uint32_t reg, uint8_t value, const int64_t 
 int32_t k0e_dev_tick(k0e_handle *h, int64_t cycles, const int64_t *inp, size_t ninp,
                      size_t *nfx);
 int32_t k0e_dev_next_due(k0e_handle *h, const int64_t *inp, size_t ninp);
+int32_t k0e_dev_due(k0e_handle *h, const int64_t *inp, size_t ninp, int64_t *out);
 int32_t k0e_dev_call(k0e_handle *h, const uint8_t *name, size_t nlen,
                      const int64_t *args, size_t nargs, const int64_t *inp, size_t ninp,
                      size_t *nfx);
@@ -175,7 +176,16 @@ class RustDevice(BaseDevice):
 
     def next_due(self):
         inp = self.due_inputs()
-        self._check(self._lib.k0e_dev_next_due(self._handle, inp, len(inp)))
+        lib = self._lib
+        due = getattr(lib, "k0e_dev_due", None)
+        if due is not None:
+            self._check(due(self._handle, inp, len(inp), self._out))
+            value = self._out[0]
+            if value < 0:
+                return None
+            if value < 0x7FFFFFFFFFFFFFFF:
+                return value
+        self._check(lib.k0e_dev_next_due(self._handle, inp, len(inp)))
         text = self._text()
         return int(text) if text else None
 
