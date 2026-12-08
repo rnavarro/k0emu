@@ -1,9 +1,0 @@
-[package]
-name = "k0emu-engine"
-version = "0.1.0"
-edition = "2021"
-publish = false
-description = "k0emu engine mechanism: device trait, effects, schema, snapshots, exact cycle conversion"
-
-[lib]
-crate-type = ["rlib"]
