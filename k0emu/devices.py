@@ -1,4 +1,11 @@
 class BaseDevice:
+    # True: read(register) is exactly self._data[register] (after a bounds
+    # check), with no side effect, so the native core may read self._data
+    # directly (see k0emu.native).  A subclass that sets it must keep
+    # self._data a bytearray covering every register it maps.  It only
+    # counts when declared at or below the class that defines read().
+    plain_read = False
+
     # Lazy ticking (see Bus.tick).  A device may define next_due(): the
     # number of cycles, counted from the last time the bus ticked it, before
     # tick() can do anything observable (raise an interrupt, change a pin,
@@ -74,6 +81,8 @@ class BaseDevice:
 class MemoryDevice(BaseDevice):
     """A generic read/write memory device (RAM or ROM).
     Covers a contiguous address range on the bus."""
+
+    plain_read = True
 
     def __init__(self, name, *, size, fill=0x00, writable=True, high_speed=False):
         super().__init__(name, high_speed=high_speed)
