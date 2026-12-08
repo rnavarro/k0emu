@@ -3,6 +3,14 @@ import os
 from k0emu.bus import Bus
 from k0emu.devices import MemoryDevice
 
+
+def native_requested():
+    """True if K0EMU_NATIVE names a library and K0EMU_PYTHON does not force
+    the Python core."""
+    return (bool(os.environ.get("K0EMU_NATIVE"))
+            and os.environ.get("K0EMU_PYTHON", "") in ("", "0"))
+
+
 class Processor:
     RESET_VECTOR_ADDRESS = 0x0000
     BRK_VECTOR_ADDRESS = 0x003E
@@ -21,9 +29,10 @@ class Processor:
         self._halt_rewind_pending = False
         self.run_state = RunState.RUNNING
         self.pc = 0
-        # Native core (k0emu.native), opt-in: K0EMU_NATIVE names the library.
+        # Native core (k0emu.native), opt-in: K0EMU_NATIVE names the library;
+        # K0EMU_PYTHON=1 forces the Python core even then.
         self.native = None
-        if os.environ.get("K0EMU_NATIVE"):
+        if native_requested():
             from k0emu import native
             native.enable(self)
 

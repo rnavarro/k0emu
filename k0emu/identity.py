@@ -11,7 +11,8 @@ def build_digest(native_library=None):
     Python sources: every .py under the k0emu package (tests excluded),
     hashed as (relative path, sha256 of the bytes), in sorted order.
 
-    Native library: `native_library`, else $K0EMU_NATIVE if set.  Its bytes
+    Native library: `native_library`, else $K0EMU_NATIVE if set and
+    $K0EMU_PYTHON does not force the Python core (as Processor does).  Its bytes
     are added after a "native" marker; with no library, a "python" marker is
     added instead, so the two kinds of run never share a digest.
 
@@ -30,7 +31,9 @@ def build_digest(native_library=None):
             digest.update(os.path.relpath(full, root).encode("utf-8") + b"\0")
             with open(full, "rb") as fh:
                 digest.update(hashlib.sha256(fh.read()).digest())
-    path = native_library or os.environ.get("K0EMU_NATIVE")
+    path = native_library
+    if path is None and os.environ.get("K0EMU_PYTHON", "") in ("", "0"):
+        path = os.environ.get("K0EMU_NATIVE")
     if path:
         digest.update(b"native\0")
         with open(path, "rb") as fh:

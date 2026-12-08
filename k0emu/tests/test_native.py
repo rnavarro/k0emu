@@ -196,3 +196,20 @@ class NativeDifferentialTests(unittest.TestCase):
         proc.run(5)
         self.assertEqual(twin.total_cycles, proc.total_cycles)
         self.assertIsNot(twin.native, proc.native)
+
+
+class ForcePythonTests(unittest.TestCase):
+    """K0EMU_PYTHON=1 keeps the Python core even when K0EMU_NATIVE is set."""
+
+    def test_k0emu_python_wins_over_k0emu_native(self):
+        saved = {k: os.environ.pop(k, None)
+                 for k in ("K0EMU_NATIVE", "K0EMU_PYTHON")}
+        try:
+            os.environ["K0EMU_NATIVE"] = "/nonexistent/libk0emu_native.so"
+            os.environ["K0EMU_PYTHON"] = "1"
+            self.assertIsNone(Processor().native)
+        finally:
+            for k, v in saved.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
