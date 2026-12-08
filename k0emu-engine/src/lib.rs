@@ -29,6 +29,9 @@ pub struct Effect {
 
 /// `bus.interrupt(device, interrupts[a])`.
 pub const EFFECT_INTERRUPT: i64 = 1;
+/// A device-specific report for Python (a violation, ...): `a` is the
+/// device's report code, `b` its argument.  The proxy subclass formats it.
+pub const EFFECT_REPORT: i64 = 2;
 
 #[derive(Default)]
 pub struct Effects {
@@ -38,6 +41,9 @@ pub struct Effects {
 impl Effects {
     pub fn interrupt(&mut self, index: i64) {
         self.list.push(Effect { kind: EFFECT_INTERRUPT, a: index, b: 0 });
+    }
+    pub fn report(&mut self, code: i64, arg: i64) {
+        self.list.push(Effect { kind: EFFECT_REPORT, a: code, b: arg });
     }
 }
 

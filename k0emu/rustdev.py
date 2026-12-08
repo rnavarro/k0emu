@@ -49,6 +49,7 @@ const uint8_t *k0e_dev_text(k0e_handle *h, int32_t error, size_t *len);
 
 OK, ERROR, PANIC = 0, 1, 2
 EFFECT_INTERRUPT = 1
+EFFECT_REPORT = 2
 
 _LIBS = {}
 
@@ -139,11 +140,17 @@ class RustDevice(BaseDevice):
             effect = fx[i]
             if effect.kind == EFFECT_INTERRUPT:
                 self.bus.interrupt(self, self.interrupts[effect.a])
+            elif effect.kind == EFFECT_REPORT:
+                self.report(effect.a, effect.b)
             else:
                 raise NativeError("%s: unknown effect %d"
                                   % (self.name, effect.kind))
 
     # -- BaseDevice ------------------------------------------------------------
+
+    def report(self, code, arg):
+        """An EFFECT_REPORT from the Rust device (a violation, ...)."""
+        raise NativeError("%s: unhandled report %d" % (self.name, code))
 
     def read(self, register):
         self._check_bounds(register)
