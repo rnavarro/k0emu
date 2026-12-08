@@ -93,6 +93,8 @@ typedef struct {
     uint64_t *log;
     uint32_t log_cap, log_len;
     const uint16_t *src_vector;
+    uint32_t py_cause;
+    int32_t py_addr;
 } k0n_slice;
 uint32_t k0n_version(void);
 uint32_t k0n_run(k0n_state *st, const k0n_map *map);
@@ -345,6 +347,8 @@ class Native:
                     break
                 if reason == EXIT_PY:
                     stats["python"] += 1
+                    if sl is not None:
+                        sl.count_exit(bus, stats)
                     step(proc)
                 elif reason == EXIT_DUE:
                     stats["due"] += 1
@@ -478,6 +482,9 @@ class _SliceSetup:
             e.source = source
         self._pending = {}
         self.dispatched = 0
+        self._regs_obj = None
+        self._regs_buf = None
+        self._handles = [None] * len(entries)
 
     def map_intc(self, native, bus):
         """Hand the controller's registers to the native core (KIND_INTC),
@@ -528,9 +535,12 @@ class _SliceSetup:
             if d < py_due:
                 py_due = d
         c.py_due = py_due
-        regs = self.ffi.from_buffer(intc._regs, require_writable=True)
-        keep.append(regs)
-        c.regs = regs
+        regs = intc._regs
+        if regs is not self._regs_obj:
+            # (reset() rebinds _regs)
+            self._regs_obj = regs
+            self._regs_buf = self.ffi.from_buffer(regs, require_writable=True)
+            c.regs = self._regs_buf
         c.intc_dirty = 1 if intc._dirty else 0
         result = intc._result
         c.result = -1 if result is None else result.source_index
@@ -543,26 +553,34 @@ class _SliceSetup:
         c.shadow_hit = 0
         c.log_len = 0
         horizon = NEVER
+        bound = None
         for device in self.python_called:
             fn = getattr(device, "fastforward_horizon", None)
             if fn is None:
                 horizon = 0            # cannot bound it: flush every time
+                bound = device
                 break
             h = fn(_always)
             if h is not None:
                 h += synced[device]
                 if h < horizon:
                     horizon = h
+                    bound = device
+        self._bound = bound
         c.py_horizon = horizon
         self._dirty0 = c.intc_dirty
         self._elapsed0 = c.elapsed
+        handles = self._handles
         for i, device in enumerate(self.devices):
             e = self._entries[i]
-            dffi, lib = device._ffi, device._lib
-            e.handle = self._ptr(dffi, device._handle)
-            e.tick = self._ptr(dffi, lib.k0e_dev_tick)
-            e.effects = self._ptr(dffi, lib.k0e_dev_effects)
-            e.due = self._ptr(dffi, lib.k0e_dev_due)
+            handle = device._handle
+            if handle is not handles[i]:
+                dffi, lib = device._ffi, device._lib
+                e.handle = self._ptr(dffi, handle)
+                e.tick = self._ptr(dffi, lib.k0e_dev_tick)
+                e.effects = self._ptr(dffi, lib.k0e_dev_effects)
+                e.due = self._ptr(dffi, lib.k0e_dev_due)
+                handles[i] = handle
             e.synced = synced[device]
             e.abs_due = abs_due[device]
             p, q = device._ratio()
@@ -630,6 +648,19 @@ class _SliceSetup:
             self.dispatched += n
         bus._update_due()
         return passes
+
+    _CAUSES = ("other", "device", "horizon", "mask", "shadow")
+
+    def count_exit(self, bus, stats):
+        """Exit statistics: why this instruction runs in Python."""
+        c = self.c
+        cause = self._CAUSES[c.py_cause] if c.py_cause < 5 else "?"
+        if cause == "device" and c.py_addr >= 0:
+            cause += ":" + bus._devices_by_address[c.py_addr].name
+        elif cause == "horizon" and self._bound is not None:
+            cause += ":" + self._bound.name
+        key = "py:" + cause
+        stats[key] = stats.get(key, 0) + 1
 
     def shadow_check(self, bus):
         """K0EMU_SLICE_SHADOW: the native core would have done this IF access

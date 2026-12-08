@@ -101,7 +101,16 @@ pub struct SliceC {
     pub log_len: u32,
     /// Per source: its vector address (plain-readable, checked by Python).
     pub src_vector: *const u16,
+    /// Out, for an EXIT_PY: why (PY_*) and the address, or -1.
+    pub py_cause: u32,
+    pub py_addr: i32,
 }
+
+pub const PY_OTHER: u32 = 0; // an opcode not ported, or a non-memory reason
+pub const PY_DEVICE: u32 = 1; // a Python device's address
+pub const PY_HORIZON: u32 = 2; // an IF access past a Python device's horizon
+pub const PY_MASK: u32 = 3; // an MK/PR write
+pub const PY_SHADOW: u32 = 4; // the shadow check
 
 /// Borrowed views of a SliceC's arrays for the duration of one run.
 pub struct Slice<'a> {
@@ -127,15 +136,22 @@ impl<'a> Slice<'a> {
     /// devices' next_due reads: Python reschedules them.  An IF access must
     /// flush the Python devices once one of them may have raised a request.
     pub fn may_access(&mut self, reg: usize, write: bool) -> bool {
-        if reg >= 12 || self.regs.is_none() || (write && reg >= 4) {
+        if reg >= 12 || self.regs.is_none() {
+            self.c.py_cause = PY_OTHER;
+            return false;
+        }
+        if write && reg >= 4 {
+            self.c.py_cause = PY_MASK;
             return false;
         }
         if reg < 4 {
             if self.c.elapsed + self.owed >= self.c.py_horizon {
+                self.c.py_cause = PY_HORIZON;
                 return false;
             }
             if self.c.shadow != 0 {
                 self.c.shadow_hit = 1;
+                self.c.py_cause = PY_SHADOW;
                 return false;
             }
         }

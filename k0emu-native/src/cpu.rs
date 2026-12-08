@@ -95,13 +95,32 @@ impl<'a> Cpu<'a> {
     fn plain_read(&mut self, a: u16) -> R<u8> {
         let i = a as usize;
         match self.map.kind[i] {
-            KIND_DEVICE => Err(Py),
-            KIND_INTC => self.intc_access(i, None),
+            KIND_DEVICE => self.to_python(i),
+            KIND_INTC => self.intc_access(i, None).map_err(|e| self.note(i, e)),
             _ => {
                 let b = self.map.buf[i] as usize;
                 Ok(self.bufs[b][self.map.off[i] as usize])
             }
         }
+    }
+
+    /// An access Python must make: note the address (and that it is a
+    /// device's) for the exit statistics.
+    #[cold]
+    fn to_python<T>(&mut self, i: usize) -> R<T> {
+        if let Some(s) = self.sl.as_mut() {
+            s.c.py_cause = crate::dslice::PY_DEVICE;
+            s.c.py_addr = i as i32;
+        }
+        Err(Py)
+    }
+
+    #[cold]
+    fn note(&mut self, i: usize, e: Py) -> Py {
+        if let Some(s) = self.sl.as_mut() {
+            s.c.py_addr = i as i32;
+        }
+        e
     }
 
     /// A CPU access to an interrupt controller register, natively: Bus.read
@@ -149,8 +168,8 @@ impl<'a> Cpu<'a> {
                 Ok(())
             }
             KIND_ROM => Ok(()), // MemoryDevice(writable=False).write: no effect
-            KIND_INTC => self.intc_access(i, Some(v)).map(|_| ()),
-            _ => Err(Py),
+            KIND_INTC => self.intc_access(i, Some(v)).map(|_| ()).map_err(|e| self.note(i, e)),
+            _ => self.to_python(i),
         }
     }
 

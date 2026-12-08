@@ -213,6 +213,8 @@ fn run(st: &mut State, mut cpu: Cpu, mut trace: Option<&mut [u8]>, stop: Option<
         cpu.inst = 0;
         if let Some(s) = cpu.sl.as_mut() {
             s.owed = owed;
+            s.c.py_cause = dslice::PY_OTHER;
+            s.c.py_addr = -1;
         }
         let executed = ops::execute(&mut cpu);
         if let Some(s) = cpu.sl.as_mut() {
