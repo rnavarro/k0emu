@@ -308,3 +308,34 @@ It shows the boundary works: cffi calls cost about 15 ns, the engine is
 byte-identical to the Python core, and it runs +83% (MGH077) and +38% (MWH089)
 in instr/s.  It becomes `k0emu-engine` as steps 2 and 3 move the scheduler and
 devices across.
+
+## Facade phase 1 deltas (hp 099efd5, reviewed 2026-12-07)
+
+hp's bench facade (`tools/engine/`, docs/engine-facade.md) implements this
+API over the Python engine.  These differences are accepted into the contract:
+
+- **Boundary order:** at the boundary a run stops at, due injections and pacers
+  act first, then the stop reasons are checked, and the host's code runs after
+  the run returns.  This is the in-tick peer order.
+- **State hash:** observers (watch hooks, component hooks, instance attributes
+  shadowing callable class attributes) and trace slots are not hashed, and an
+  idle injection queue is omitted.  Clone and snapshot carry the observers,
+  and keep trace buffers by reference.
+- **Comparison profiles:** `CROSS_ARM` is a named comparison profile whose
+  name is part of the dump.  The identity profile stays the default.
+- **Exit:** `Exit.ran` is the number of instructions the call ran.  For a pair,
+  `Exit.steps` is the stopping engine's, and a pair can stop with `WATCH`.
+- **Watches:** a `service` watch kind covers accesses made between
+  instructions.  A foreign hook on an unwatched device counts as data.
+- **Pair and state:** `link(delay>0)` is refused.  `restore` returns a new
+  machine that the engine adopts, and `clone` refuses closure hooks.
+- **Deferred to a later phase:** `events(kinds)`, the `HIDDEN_ROM` exit,
+  `advance` and `flash_write`, and data (non-callable) predicates.
+  `PREDICATE` steps one instruction per batch, so the native core gains
+  nothing there.
+- **Fast-forward:** `steps` leaves out instructions the fast-forward skipped.
+  Compare with `steps=False` across a skipped run and a stepped one.
+- **Emulated time:** it comes from an eagerly ticked device, which turns the
+  native core off for any run with it mounted (`track_time`, Pair,
+  LinkPair).  The restructure's scheduler is to derive time from cycle
+  segments without an eager device.
